@@ -5,6 +5,12 @@ __pycache__
 *.pyc
 .env
 state.json
+journal.db
+trades.db
+backtest_*.csv
+journal.db
+trades.db
+backtest_*.csv
 Kronos
 .git
 *.log

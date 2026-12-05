@@ -14,10 +14,8 @@ symbol closes, Telegram lists what is still open so you can pick one.
 import json
 import logging
 import os
-import sqlite3
 import sys
 import time
-import uuid
 
 import pandas as pd
 import requests
@@ -42,6 +40,8 @@ def _load_dotenv(path):
 
 
 _load_dotenv(os.path.join(BOT_DIR, ".env"))
+
+from journal import JOURNAL, summarize_scans, summarize_trades, to_ts  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
@@ -102,7 +102,9 @@ POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
-DB_FILE = os.getenv("DB_FILE", os.path.join(BOT_DIR, "trades.db"))
+# Key for the open-signal state in the database. Only one bot should run per key.
+BOT_INSTANCE = os.getenv("BOT_INSTANCE", "main")
+SHADOW_RESOLVE_SECONDS = 60
 KRONOS_REPO = os.getenv("KRONOS_REPO", os.path.join(BOT_DIR, "Kronos"))
 KRONOS_SIZE = os.getenv("KRONOS_SIZE", "mini").strip().lower()
 
@@ -156,6 +158,8 @@ def choice_menu():
         "/btc   — BTCUSD (usually open 24/7)\n"
         "/eth   — ETHUSD (usually open 24/7)\n"
         "/status — current symbol + market\n"
+        "/stats — win rates (sent + skipped setups)\n"
+        "/backtest — last backtest result\n"
         "/help"
     )
 
@@ -499,16 +503,22 @@ def load_kronos():
     log.info("Kronos ready on %s", PREDICTOR.device)
 
 
-def forecast(df):
-    closed = df.iloc[:-1].tail(LOOKBACK).reset_index(drop=True)
-    if len(closed) < LOOKBACK:
-        raise RuntimeError(f"Need {LOOKBACK} closed candles, have {len(closed)}")
-    x_df = closed[["open", "high", "low", "close", "volume"]].copy()
-    x_timestamp = pd.Series(pd.to_datetime(closed["time"], utc=True))
+def _window_inputs(closed):
+    x_df = closed[["open", "high", "low", "close", "volume"]].reset_index(drop=True)
+    x_timestamp = pd.Series(pd.to_datetime(closed["time"], utc=True)).reset_index(drop=True)
     last_time = x_timestamp.iloc[-1]
     y_timestamp = pd.Series(
         [last_time + pd.Timedelta(minutes=SIGNAL_TF_MIN * (i + 1)) for i in range(PRED_LEN)]
     )
+    return x_df, x_timestamp, y_timestamp
+
+
+def forecast(df):
+    """Forecast from the latest closed candles (the last row of df is still forming)."""
+    closed = df.iloc[:-1].tail(LOOKBACK).reset_index(drop=True)
+    if len(closed) < LOOKBACK:
+        raise RuntimeError(f"Need {LOOKBACK} closed candles, have {len(closed)}")
+    x_df, x_timestamp, y_timestamp = _window_inputs(closed)
     pred = PREDICTOR.predict(
         df=x_df,
         x_timestamp=x_timestamp,
@@ -519,7 +529,22 @@ def forecast(df):
         sample_count=SAMPLE_COUNT,
         verbose=False,
     )
-    return float(closed["close"].iloc[-1]), pred, last_time, closed.iloc[-1]
+    return float(closed["close"].iloc[-1]), pred, x_timestamp.iloc[-1], closed.iloc[-1]
+
+
+def forecast_batch(windows):
+    """Forecast several closed-candle windows of LOOKBACK rows in one Kronos call."""
+    inputs = [_window_inputs(w) for w in windows]
+    return PREDICTOR.predict_batch(
+        df_list=[i[0] for i in inputs],
+        x_timestamp_list=[i[1] for i in inputs],
+        y_timestamp_list=[i[2] for i in inputs],
+        pred_len=PRED_LEN,
+        T=1.0,
+        top_p=0.9,
+        sample_count=SAMPLE_COUNT,
+        verbose=False,
+    )
 
 
 def candle_confirms(side, last_candle):
@@ -597,7 +622,12 @@ GRADE_META = {
 }
 
 
-def judge(last_close, pred, last_candle):
+def analyze(last_close, pred, last_candle):
+    """
+    Score one Kronos forecast. Returns None for a flat forecast, otherwise a dict
+    with the direction, metrics, levels in points, and the grade (None = skip).
+    grade_if_candle is the grade it would get if the last-candle rule were off.
+    """
     closes = pred["close"].astype(float)
     highs = pred["high"].astype(float)
     lows = pred["low"].astype(float)
@@ -623,7 +653,7 @@ def judge(last_close, pred, last_candle):
             adverse_pts = (float(highs.max()) - last_close) / POINT
             target_pts = (last_close - float(lows.min())) / POINT
     else:
-        return None, "Kronos forecast is flat", None
+        return None
 
     agree = with_it / len(closes)
     move = abs(end_pts)
@@ -637,9 +667,8 @@ def judge(last_close, pred, last_candle):
     max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
     need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
     confirmed = candle_confirms(side, last_candle)
-    grade = grade_entry(
-        agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts
-    )
+    grade = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts)
+    grade_if_candle = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, True, sl_pts)
 
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
@@ -647,19 +676,29 @@ def judge(last_close, pred, last_candle):
         f"({agree:.0%}), adverse {adverse_pts:.0f}, SL {sl_pts} pts, RR {rr:.2f}, "
         f"candle {'OK' if confirmed else 'NO'}"
     )
-    levels = {
-        "tp1_points": tp1_pts,
-        "tp2_points": tp2_pts,
-        "sl_points": sl_pts,
-        "grade": grade,
-        "agree": agree,
-        "rr": rr,
-    }
-
     if grade is None:
-        why = "last candle did not confirm" if not confirmed else "not strong enough for RISKY/SAFE/GUARANTEED"
-        return None, reason + f" | SKIP: {why}", None
-    return side, reason + f" | {grade} ENTRY", levels
+        skip_reason = "last candle did not confirm" if not confirmed else "not strong enough"
+        reason += f" | SKIP: {skip_reason}"
+    else:
+        skip_reason = None
+        reason += f" | {grade} ENTRY"
+    return {
+        "side": side,
+        "end_pts": float(end_pts),
+        "with_it": with_it,
+        "agree": float(agree),
+        "move": float(move),
+        "adverse_pts": float(adverse_pts),
+        "sl_points": float(sl_pts),
+        "tp1_points": float(tp1_pts),
+        "tp2_points": float(tp2_pts),
+        "rr": float(rr),
+        "candle_ok": bool(confirmed),
+        "grade": grade,
+        "grade_if_candle": grade_if_candle,
+        "skip_reason": skip_reason,
+        "reason": reason,
+    }
 
 
 def make_levels(side, entry, level_pts):
@@ -674,202 +713,193 @@ def make_levels(side, entry, level_pts):
     }
 
 
-def check_hits(sig, candles):
+def advance_trade(t, candles):
     """
-    Prefer TP before SL on the same candle so a spike that tags TP1 can continue.
-    After TP1, optionally move SL to breakeven so the trade can run to TP2.
+    Walk candles from t["start"] and update the trade dict in place.
+    Events: TP1, LOCK (SL moved to TP1), TP2, SL. Safe to call repeatedly on an
+    overlapping candle window: SL is not checked on candles at or before the
+    lock candle, so the old pre-TP1 candles cannot fake an SL after the lock.
+    On a candle that tags TP1 the TP is assumed to come first.
     """
-    buy = sig["side"] == "BUY"
-    start = pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)
+    buy = t["side"] == "BUY"
+    start = to_ts(t["start"])
+    lock_time = to_ts(t["lock_time"]) if t.get("lock_time") else None
     events = []
     for _, candle in candles[candles["time"] >= start].iterrows():
-        tp1_hit = candle["high"] >= sig["tp1"] if buy else candle["low"] <= sig["tp1"]
-        tp2_hit = candle["high"] >= sig["tp2"] if buy else candle["low"] <= sig["tp2"]
-        sl_hit = candle["low"] <= sig["sl"] if buy else candle["high"] >= sig["sl"]
+        ct = to_ts(candle["time"])
+        hi, lo = float(candle["high"]), float(candle["low"])
+        tp1_hit = hi >= t["tp1"] if buy else lo <= t["tp1"]
+        tp2_hit = hi >= t["tp2"] if buy else lo <= t["tp2"]
+        sl_hit = lo <= t["sl"] if buy else hi >= t["sl"]
+        if lock_time is not None and ct <= lock_time:
+            sl_hit = False
 
-        if tp1_hit and not sig.get("tp1_hit"):
-            sig["tp1_hit"] = True
+        if (tp1_hit or tp2_hit) and not t.get("tp1_hit"):
+            t["tp1_hit"] = True
             events.append("TP1")
-            if MOVE_SL_TO_TP1_AFTER_TP1 and not sig.get("sl_locked"):
-                # Lock profit: SL jumps to TP1 so a reverse does not wipe the gain.
-                sig["sl"] = float(sig["tp1"])
-                sig["sl_locked"] = True
+            if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
+                t["sl"] = float(t["tp1"])
+                t["sl_locked"] = True
+                t["lock_time"] = ct.isoformat()
+                lock_time = ct
+                sl_hit = False
                 events.append("LOCK")
 
         if tp2_hit:
-            if not sig.get("tp1_hit"):
-                sig["tp1_hit"] = True
-                events.append("TP1")
-                if MOVE_SL_TO_TP1_AFTER_TP1 and not sig.get("sl_locked"):
-                    sig["sl"] = float(sig["tp1"])
-                    sig["sl_locked"] = True
-                    events.append("LOCK")
             events.append("TP2")
-            sig["status"] = "closed"
-            sig["_closed_by"] = "TP2"
+            t.update(status="closed", exit_reason="TP2", exit=float(t["tp2"]), exit_time=ct.isoformat())
             break
-
         if sl_hit:
             events.append("SL")
-            sig["status"] = "closed"
-            sig["_closed_by"] = "SL"
+            t.update(status="closed", exit_reason="SL", exit=float(t["sl"]), exit_time=ct.isoformat())
             break
     return events
 
 
+def outcome_of(t):
+    """TP2, TP1_LOCK (stopped at the locked TP1), or SL."""
+    if t.get("exit_reason") == "TP2":
+        return "TP2"
+    return "TP1_LOCK" if t.get("sl_locked") else "SL"
+
+
+def points_between(side, entry, exit_price):
+    direction = 1 if side == "BUY" else -1
+    return (float(exit_price) - float(entry)) / POINT * direction
+
+
+def settle(t, candles, expired):
+    """
+    Run a fresh trade dict over candles. Returns the outcome fields, or None if
+    it is still open and not yet expired. Expired trades are marked to market.
+    """
+    advance_trade(t, candles)
+    start = to_ts(t["start"])
+    if t.get("status") == "closed":
+        exit_at = to_ts(t["exit_time"])
+        return {
+            "outcome": outcome_of(t),
+            "tp1_hit": bool(t.get("tp1_hit")),
+            "exit_price": t["exit"],
+            "exit_at": exit_at,
+            "result_pts": points_between(t["side"], t["entry"], t["exit"]),
+            "minutes_held": (exit_at - start).total_seconds() / 60,
+        }
+    if not expired:
+        return None
+    after = candles[candles["time"] >= start]
+    if after.empty:
+        return {"outcome": "UNRESOLVED"}
+    last = after.iloc[-1]
+    return {
+        "outcome": "EXPIRED",
+        "tp1_hit": bool(t.get("tp1_hit")),
+        "exit_price": float(last["close"]),
+        "exit_at": to_ts(last["time"]),
+        "result_pts": points_between(t["side"], t["entry"], float(last["close"])),
+        "minutes_held": (to_ts(last["time"]) - start).total_seconds() / 60,
+    }
+
+
+def scan_row(a, entry, bar_time, source, run_id=None, taken=False):
+    """One row for the scans table: the setup plus its would-be levels."""
+    levels = make_levels(a["side"], entry, a)
+    return {
+        "source": source,
+        "run_id": run_id,
+        "symbol": SYMBOL,
+        "tf_min": SIGNAL_TF_MIN,
+        "pred_len": PRED_LEN,
+        "bar_time": to_ts(bar_time),
+        "start_at": to_ts(bar_time) + pd.Timedelta(minutes=SIGNAL_TF_MIN),
+        "side": a["side"],
+        "entry": float(entry),
+        "sl": levels["sl"],
+        "tp1": levels["tp1"],
+        "tp2": levels["tp2"],
+        "sl_points": a["sl_points"],
+        "tp1_points": a["tp1_points"],
+        "tp2_points": a["tp2_points"],
+        "end_pts": a["end_pts"],
+        "agree": a["agree"],
+        "adverse_pts": a["adverse_pts"],
+        "move_pts": a["move"],
+        "rr": a["rr"],
+        "candle_ok": a["candle_ok"],
+        "grade": a["grade"],
+        "grade_if_candle": a["grade_if_candle"],
+        "skip_reason": a["skip_reason"],
+        "taken": taken,
+    }
+
+
+def trade_from_row(row):
+    return {
+        "side": row["side"],
+        "entry": float(row["entry"]),
+        "sl": float(row["sl"]),
+        "tp1": float(row["tp1"]),
+        "tp2": float(row["tp2"]),
+        "start": to_ts(row["start_at"]),
+    }
+
+
 # ------------------------------------------------------------------ journal
-def db():
-    conn = sqlite3.connect(DB_FILE)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS trades (
-            id TEXT PRIMARY KEY,
-            opened_at TEXT NOT NULL,
-            closed_at TEXT,
-            symbol TEXT NOT NULL,
-            side TEXT NOT NULL,
-            grade TEXT,
-            entry REAL,
-            sl REAL,
-            tp1 REAL,
-            tp2 REAL,
-            sl_points REAL,
-            tp1_points REAL,
-            tp2_points REAL,
-            agree REAL,
-            rr REAL,
-            reason TEXT,
-            outcome TEXT,
-            tp1_hit INTEGER DEFAULT 0,
-            be_moved INTEGER DEFAULT 0,
-            result_pts REAL
-        )
-        """
+def stats_text(days=14):
+    since = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)
+    trades = JOURNAL.fetch_df(
+        "SELECT * FROM trades WHERE symbol=%s AND outcome IS NOT NULL AND outcome <> 'open' "
+        "AND opened_at >= %s",
+        (SYMBOL, since),
     )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            trade_id TEXT NOT NULL,
-            at TEXT NOT NULL,
-            event TEXT NOT NULL,
-            price REAL,
-            FOREIGN KEY(trade_id) REFERENCES trades(id)
-        )
-        """
+    scans = JOURNAL.fetch_df(
+        "SELECT * FROM scans WHERE source='live' AND symbol=%s AND start_at >= %s",
+        (SYMBOL, since),
     )
-    conn.commit()
-    return conn
+    return (
+        f"{SYMBOL} — last {days} days ({JOURNAL.describe()})\n\n"
+        + summarize_trades(trades)
+        + "\n\n"
+        + summarize_scans(scans, "Every scan incl. skipped (what would have happened):")
+    )
 
 
-def journal_open(sig):
-    trade_id = sig.get("id") or str(uuid.uuid4())
-    sig["id"] = trade_id
-    with db() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO trades (
-                id, opened_at, symbol, side, grade, entry, sl, tp1, tp2,
-                sl_points, tp1_points, tp2_points, agree, rr, reason, outcome
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                trade_id,
-                sig["time"],
-                sig.get("symbol") or SYMBOL,
-                sig["side"],
-                sig.get("grade"),
-                sig["entry"],
-                sig["sl"],
-                sig["tp1"],
-                sig["tp2"],
-                sig.get("sl_points"),
-                sig.get("tp1_points"),
-                sig.get("tp2_points"),
-                sig.get("agree"),
-                sig.get("rr"),
-                sig.get("reason"),
-                "open",
-            ),
-        )
-        conn.commit()
-    return trade_id
+def backtest_text():
+    run = JOURNAL.latest_backtest(SYMBOL) or JOURNAL.latest_backtest()
+    if not run:
+        return "No backtest saved yet. On your PC run:  python backtest.py --days 14"
+    return run["summary"]
 
 
-def journal_event(sig, event, price):
-    trade_id = sig.get("id")
-    if not trade_id:
+def resolve_shadow_scans(state, force=False):
+    """Fill in the would-be outcome of past live scans, taken or skipped."""
+    now = pd.Timestamp.now(tz="UTC")
+    last = state.get("shadow_resolved_at")
+    if not force and last and (now - pd.Timestamp(last)).total_seconds() < SHADOW_RESOLVE_SECONDS:
         return
-    now = pd.Timestamp.now(tz="UTC").isoformat()
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO events (trade_id, at, event, price) VALUES (?, ?, ?, ?)",
-            (trade_id, now, event, price),
-        )
-        if event == "TP1":
-            conn.execute("UPDATE trades SET tp1_hit=1, sl=? WHERE id=?", (sig["sl"], trade_id))
-        elif event == "LOCK":
-            conn.execute("UPDATE trades SET be_moved=1, sl=? WHERE id=?", (sig["sl"], trade_id))
-        elif event in ("TP2", "SL", "EXPIRED"):
-            direction = 1 if sig["side"] == "BUY" else -1
-            exit_px = sig["tp2"] if event == "TP2" else sig["sl"] if event == "SL" else sig["entry"]
-            result_pts = (exit_px - sig["entry"]) / POINT * direction if event != "EXPIRED" else 0.0
-            conn.execute(
-                """
-                UPDATE trades
-                SET closed_at=?, outcome=?, result_pts=?, sl=?
-                WHERE id=?
-                """,
-                (now, event, result_pts, sig["sl"], trade_id),
-            )
-        conn.commit()
-
-
-def stats_text(limit=50):
-    with db() as conn:
-        rows = conn.execute(
-            """
-            SELECT grade, outcome, result_pts, side, symbol, opened_at
-            FROM trades
-            WHERE outcome IS NOT NULL AND outcome != 'open'
-            ORDER BY opened_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
-        by_grade = conn.execute(
-            """
-            SELECT grade,
-                   COUNT(*) as n,
-                   SUM(CASE WHEN outcome='TP2' THEN 1 ELSE 0 END) as tp2,
-                   SUM(CASE WHEN outcome='SL' THEN 1 ELSE 0 END) as sl,
-                   SUM(CASE WHEN outcome='EXPIRED' THEN 1 ELSE 0 END) as exp,
-                   AVG(result_pts) as avg_pts
-            FROM trades
-            WHERE outcome IS NOT NULL AND outcome != 'open'
-            GROUP BY grade
-            """
-        ).fetchall()
-    if not rows:
-        return "No closed trades in the database yet."
-    lines = ["Trade journal (closed)", ""]
-    for grade, n, tp2, sl, exp, avg_pts in by_grade:
-        wins = tp2 or 0
-        losses = sl or 0
-        decided = wins + losses
-        wr = (100.0 * wins / decided) if decided else 0.0
-        lines.append(
-            f"{grade or '?'}: {n} trades | TP2 {wins} / SL {losses} | "
-            f"win rate {wr:.0f}% | avg {avg_pts or 0:.0f} pts"
-        )
-    lines.append("")
-    lines.append("Last few:")
-    for grade, outcome, result_pts, side, symbol, opened_at in rows[:8]:
-        lines.append(
-            f"- {opened_at[:16]} {grade} {side} {symbol} → {outcome} ({result_pts or 0:+.0f} pts)"
-        )
-    lines.append("\nSend /stats anytime. The bot learns thresholds from this log over time.")
-    return "\n".join(lines)
+    state["shadow_resolved_at"] = now.isoformat()
+    pending = JOURNAL.pending_scans("live", SYMBOL)
+    if not pending:
+        return
+    try:
+        candles = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
+    except Exception as exc:
+        log.debug("Shadow resolve skipped: %s", exc)
+        return
+    # Drop the candle that is still forming.
+    candles = candles.iloc[:-1]
+    first_bar = to_ts(candles["time"].iloc[0])
+    for row in pending:
+        start = to_ts(row["start_at"])
+        expired = now - start > pd.Timedelta(hours=EXPIRE_HOURS)
+        if start < first_bar:
+            if expired:
+                JOURNAL.resolve_scan(row["id"], {"outcome": "UNRESOLVED"})
+            continue
+        horizon = candles[candles["time"] < start + pd.Timedelta(hours=EXPIRE_HOURS)]
+        result = settle(trade_from_row(row), horizon, expired)
+        if result:
+            JOURNAL.resolve_scan(row["id"], result)
 
 
 def maybe_tune_from_journal():
@@ -878,20 +908,12 @@ def maybe_tune_from_journal():
     Does not retrain Kronos — only our grade gates.
     """
     global MIN_AGREE
-    with db() as conn:
-        row = conn.execute(
-            """
-            SELECT
-              SUM(CASE WHEN outcome='TP2' THEN 1 ELSE 0 END) as wins,
-              SUM(CASE WHEN outcome='SL' THEN 1 ELSE 0 END) as losses
-            FROM trades
-            WHERE grade='GUARANTEED' AND outcome IN ('TP2','SL')
-            """
-        ).fetchone()
-    if not row:
-        return
-    wins, losses = row[0] or 0, row[1] or 0
-    total = wins + losses
+    rows = JOURNAL.safe(
+        "SELECT outcome FROM trades WHERE grade='GUARANTEED' AND outcome IN ('TP2','TP1_LOCK','SL')",
+        fetch=True,
+    )
+    wins = sum(1 for r in rows if r["outcome"] in ("TP2", "TP1_LOCK"))
+    total = len(rows)
     if total < 8:
         return
     wr = wins / total
@@ -1047,22 +1069,41 @@ def poll_telegram_commands(state):
             last = state.get("last_skip") or "No scan yet — waiting for the next closed M5 candle."
             send(f"Last scan on {SYMBOL}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
+            resolve_shadow_scans(state, force=True)
             send(stats_text())
+        elif cmd in ("/backtest", "/bt"):
+            send(backtest_text())
 
 
 # -------------------------------------------------------------------- state
+STATE_KEY = f"state:{BOT_INSTANCE}"
+
+
 def load_state():
+    """The database copy wins so a Railway redeploy keeps the open signal."""
+    raw = JOURNAL.get_state(STATE_KEY)
+    if raw is None:
+        try:
+            with open(STATE_FILE, encoding="utf-8") as handle:
+                raw = handle.read()
+        except FileNotFoundError:
+            raw = None
     try:
-        with open(STATE_FILE, encoding="utf-8") as handle:
-            return json.load(handle)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"active": None, "last_candle": None, "market_open": None, "symbol": SYMBOL}
+        state = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        state = None
+    return state or {"active": None, "last_candle": None, "market_open": None, "symbol": SYMBOL}
 
 
 def save_state(state):
     state["symbol"] = SYMBOL
-    with open(STATE_FILE, "w", encoding="utf-8") as handle:
-        json.dump(state, handle)
+    raw = json.dumps(state)
+    JOURNAL.set_state(STATE_KEY, raw)
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as handle:
+            handle.write(raw)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------- loop
@@ -1070,6 +1111,7 @@ def step(state):
     poll_telegram_commands(state)
     ensure_mt5()
     market_open = sync_market_status(state)
+    resolve_shadow_scans(state)
 
     sig = state.get("active")
     if sig:
@@ -1078,44 +1120,60 @@ def step(state):
             state["active"] = None
             save_state(state)
             return
+        sig.setdefault(
+            "start", (pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)).isoformat()
+        )
         try:
-            for event in check_hits(sig, get_candles(1, 300)):
-                if event == "LOCK":
-                    price = sig["sl"]  # already moved to TP1
-                elif event == "SL":
-                    price = sig["sl"]
-                elif event == "TP1":
-                    price = sig["tp1"]
-                else:
-                    price = sig["tp2"]
+            for event in advance_trade(sig, get_candles(1, 300)):
+                price = {"TP1": sig["tp1"], "LOCK": sig["sl"], "TP2": sig["tp2"]}.get(event, sig["sl"])
                 send(event_message(sig, event, price))
-                journal_event(sig, event, price)
+                JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
         except Exception as exc:
             log.warning("Could not check TP/SL while market status=%s: %s", market_open, exc)
         age_h = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 3600
         if sig["status"] != "closed" and age_h > EXPIRE_HOURS:
-            send(f"Signal expired after {EXPIRE_HOURS}h ({sig['side']} {SYMBOL}). No SL or TP hit.")
-            journal_event(sig, "EXPIRED", sig["entry"])
-            sig["status"] = "closed"
+            bid, ask = (None, None)
+            try:
+                bid, ask = latest_price()
+            except Exception:
+                pass
+            mark = (bid if sig["side"] == "BUY" else ask) or sig["entry"]
+            send(
+                f"Signal expired after {EXPIRE_HOURS}h ({sig['side']} {SYMBOL}). TP2/SL not hit.\n"
+                f"Price now {fmt(mark)} (~{money(pnl_usd(sig['entry'], mark, sig['side']))} if closed here)."
+            )
+            JOURNAL.trade_event(sig.get("id"), "EXPIRED", mark)
+            sig.update(status="closed", exit_reason="EXPIRED", exit=float(mark))
         if sig["status"] == "closed":
-            mins = 5 if sig.get("_closed_by") == "TP2" else COOLDOWN_MINUTES
+            outcome = "EXPIRED" if sig.get("exit_reason") == "EXPIRED" else outcome_of(sig)
+            JOURNAL.close_trade(
+                sig.get("id"),
+                outcome,
+                points_between(sig["side"], sig["entry"], sig["exit"]),
+                pnl_usd(sig["entry"], sig["exit"], sig["side"]),
+            )
+            mins = 5 if outcome == "TP2" else COOLDOWN_MINUTES
             state["cooldown_until"] = (
                 pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
             ).isoformat()
             state["active"] = None
             maybe_tune_from_journal()
         save_state(state)
-        return
 
     if not market_open:
         maybe_heartbeat(state, "Market closed for this symbol — not scanning entries.")
         return
 
     cool = state.get("cooldown_until")
-    if cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool):
-        maybe_heartbeat(state, f"Cooldownoldown until {cool} — waiting after last trade.")
-        return
+    cooling = bool(cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool))
+    scan(state, allow_entry=not state.get("active") and not cooling)
 
+
+def scan(state, allow_entry):
+    """
+    Forecast each new closed candle and record it in the scans table. Only sends
+    a signal when allow_entry (no open trade, no cooldown) and it is graded.
+    """
     df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
     closed_time = str(pd.Timestamp(df["time"].iloc[-2]))
     if closed_time == state.get("last_candle"):
@@ -1129,34 +1187,46 @@ def step(state):
 
     last_close, pred, candle_time, last_candle = forecast(df)
     state["last_candle"] = str(candle_time)
-    side, reason, level_pts = judge(last_close, pred, last_candle)
-    log.info("judge %s | %s", side or "SKIP", reason)
+    a = analyze(last_close, pred, last_candle)
+    reason = a["reason"] if a else "Kronos forecast is flat"
+    taken = bool(a and a["grade"] and allow_entry)
+    if a and a["grade"] and not allow_entry:
+        reason += " (not sent: trade open or cooldown)"
+    log.info("judge %s | %s", a["side"] if taken else "SKIP", reason)
     state["last_skip"] = reason
-    if side and level_pts:
+    scan_id = None
+    if a:
+        # Shadow copy priced at the candle close, so taken and skipped setups compare fairly.
+        scan_id = JOURNAL.record_scan(scan_row(a, last_close, candle_time, "live", taken=taken))
+    if taken:
+        side = a["side"]
         bid, ask = latest_price()
         entry = ask if side == "BUY" else bid
         # Recompute SL from live entry (crypto % stop).
-        level_pts = dict(level_pts)
+        level_pts = dict(a)
         level_pts["sl_points"] = sl_points_for(entry)
         # Keep RR honest vs final stop.
         if level_pts["tp2_points"] < level_pts["sl_points"]:
             level_pts["tp2_points"] = level_pts["sl_points"]
             level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
+        now = pd.Timestamp.now(tz="UTC")
         sig = {
             "side": side,
             "entry": entry,
             **make_levels(side, entry, level_pts),
-            "time": pd.Timestamp.now(tz="UTC").isoformat(),
+            "time": now.isoformat(),
+            "start": (now.floor("min") + pd.Timedelta(minutes=1)).isoformat(),
             "status": "open",
             "tp1_hit": False,
             "sl_locked": False,
             "reason": reason,
             "symbol": SYMBOL,
-            "grade": level_pts.get("grade"),
-            "agree": level_pts.get("agree"),
-            "rr": level_pts.get("rr"),
+            "grade": a["grade"],
+            "agree": a["agree"],
+            "rr": a["rr"],
+            "scan_id": scan_id,
         }
-        journal_open(sig)
+        JOURNAL.open_trade(sig)
         send(signal_message(sig))
         state["active"] = sig
         state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
@@ -1183,6 +1253,12 @@ def main():
     global SYMBOL
     if not TOKEN or not CHAT_ID:
         sys.exit("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID first.")
+    try:
+        JOURNAL.connect()
+        journal_note = JOURNAL.describe()
+    except Exception as exc:
+        log.error("Journal connect failed (%s): %s", JOURNAL.describe(), exc)
+        journal_note = f"{JOURNAL.describe()} — NOT CONNECTED, check DATABASE_URL"
     load_kronos()
     state = load_state()
     if state.get("symbol"):
@@ -1190,16 +1266,19 @@ def main():
     ensure_mt5(force_symbol=True)
     source = f"MT5 ({SYMBOL})" if HAVE_MT5 else f"Yahoo {yahoo_ticker()} (not Exness prices)"
     status, detail = market_status()
+    active = state.get("active")
+    resumed = f"Resumed open {active['side']} from {fmt(active['entry'])}\n" if active else ""
     send(
         f"Signal bot started — auto entries ON\n"
         f"Watching: {SYMBOL}\n"
         f"Data: {source}\n"
         f"Chart: M{SIGNAL_TF_MIN}\n"
         f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
-        f"SL {SL_POINTS} pts (≈ ${SL_POINTS * POINT:.2f}). TP1/TP2 from forecast.\n"
+        f"Journal: {journal_note}\n"
+        f"{resumed}"
         f"{status.upper()} — {detail}\n\n"
         f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
-        f"It scans every new M{SIGNAL_TF_MIN} candle and can text skips.\n\n"
+        f"Only entries and trade updates are texted. /stats = win rates, /backtest = last test.\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start

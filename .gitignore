@@ -3,6 +3,8 @@
 !.env.example
 state.json
 trades.db
+journal.db
+backtest_*.csv
 __pycache__/
 *.pyc
 .venv/

@@ -16,12 +16,45 @@ Leave `run.ps1` open. You do **not** need to ask for signals — Telegram gets t
 
 When gold closes, the bot lists what is still open and you tap `/btc` or `/eth`.
 
-`/stats` shows win rate from the SQLite trade journal (`trades.db`).
+### Journal, skipped setups, backtest
+
+Everything is saved in a database so it survives Railway redeploys:
+
+- **trades** — every signal sent, with TP1 / lock / TP2 / SL and the result in points and USD.
+- **scans** — every M5 scan, including the ones the bot skipped, plus what *would* have happened (TP2, TP1 lock, SL, expired). This shows whether the filters are skipping winners.
+- **bot_state** — the open signal, so a redeploy carries on tracking it.
+
+Telegram:
+
+- `/stats` — last 14 days: win rate per grade for sent signals and for all scans, setups blocked only by the candle rule, and win rate by forecast agreement.
+- `/backtest` — the latest backtest summary.
+
+#### Supabase setup
+
+1. Create a new project at [supabase.com](https://supabase.com). Save the database password.
+2. Click **Connect** → copy the **Session pooler** URI. Railway has no IPv6, so the direct connection will not work there. Replace `[YOUR-PASSWORD]` with the password.
+3. Add it as `DATABASE_URL` in Railway → Variables, and in your local `.env`.
+
+Tables are created automatically on the first start. Without `DATABASE_URL`, the bot uses a local `journal.db` file instead.
+
+Run only one copy of the bot (local **or** Railway) at a time. Both would share the same saved state.
+
+#### Backtest
+
+Replays past candles through Kronos and the same grading and TP/SL rules:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python backtest.py --symbol eth --days 7            # every M5 candle (~2000 scans, ~3 s each on CPU)
+python backtest.py --symbol gold --days 30 --stride 3   # every 3rd candle, faster
+```
+
+It prints the win rate per grade and an "as-live" result (one trade at a time with cooldowns), saves a CSV, and stores the summary for `/backtest`. Yahoo keeps about 60 days of M5 history. With MetaTrader open, the Exness history is used. Backtest entries use the candle close with no spread, so live results will be a little worse.
 
 ### Trade management
 
 - Crypto stops use **~1.2% of price** (not a tiny 500-point/$5 stop).
-- When **TP1** hits, SL moves to **breakeven** so the trade can continue to TP2.
+- When **TP1** hits, SL moves to **TP1** to lock that profit, and the trade continues to TP2.
 - After an SL, a short **cooldown** blocks revenge re-entries.
 
 On each new closed candle:
@@ -48,6 +81,7 @@ On each new closed candle:
 ```
 TELEGRAM_BOT_TOKEN=...
 TELEGRAM_CHAT_ID=...
+DATABASE_URL=postgresql://postgres.xxxx:PASSWORD@aws-0-xx.pooler.supabase.com:5432/postgres
 SYMBOL=BTCUSD
 SIGNAL_TF_MIN=5
 KRONOS_SIZE=mini
