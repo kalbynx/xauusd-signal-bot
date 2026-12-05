@@ -83,14 +83,19 @@ MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
 CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
 MIN_AGREE = float(os.getenv("MIN_AGREE", "0.65"))
 MIN_RR = float(os.getenv("MIN_RR", "1.0"))
-NOTIFY_SKIPS = os.getenv("NOTIFY_SKIPS", "0").strip() not in ("0", "false", "False", "no")
-HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "30"))
+# Never spam Telegram with "no entry yet" skips. Only entries + TP/SL updates.
+NOTIFY_SKIPS = False
+HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
 # After an SL, wait before the next entry (stops chase/revenge signals).
 COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
-# After TP1, move stop to entry so the trade can continue to TP2 without full loss.
-MOVE_SL_TO_BE_AFTER_TP1 = os.getenv("MOVE_SL_TO_BE_AFTER_TP1", "1").strip() not in (
+# After TP1, move stop UP to TP1 (lock that profit) so the trade can continue to TP2.
+MOVE_SL_TO_TP1_AFTER_TP1 = os.getenv("MOVE_SL_TO_TP1_AFTER_TP1", "1").strip() not in (
     "0", "false", "False", "no",
 )
+# Optional lot size so Telegram can show estimated $ P/L (Exness contract dependent).
+LOT_SIZE = float(os.getenv("LOT_SIZE", "0.01"))
+# $ per 1.00 price move per 1.00 lot. Crypto CFDs on many Exness accounts ≈ 1.
+USD_PER_PRICE_PER_LOT = float(os.getenv("USD_PER_PRICE_PER_LOT", "1"))
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
@@ -684,19 +689,20 @@ def check_hits(sig, candles):
         if tp1_hit and not sig.get("tp1_hit"):
             sig["tp1_hit"] = True
             events.append("TP1")
-            if MOVE_SL_TO_BE_AFTER_TP1 and not sig.get("be_moved"):
-                sig["sl"] = float(sig["entry"])
-                sig["be_moved"] = True
-                events.append("BE")
+            if MOVE_SL_TO_TP1_AFTER_TP1 and not sig.get("sl_locked"):
+                # Lock profit: SL jumps to TP1 so a reverse does not wipe the gain.
+                sig["sl"] = float(sig["tp1"])
+                sig["sl_locked"] = True
+                events.append("LOCK")
 
         if tp2_hit:
             if not sig.get("tp1_hit"):
                 sig["tp1_hit"] = True
                 events.append("TP1")
-                if MOVE_SL_TO_BE_AFTER_TP1 and not sig.get("be_moved"):
-                    sig["sl"] = float(sig["entry"])
-                    sig["be_moved"] = True
-                    events.append("BE")
+                if MOVE_SL_TO_TP1_AFTER_TP1 and not sig.get("sl_locked"):
+                    sig["sl"] = float(sig["tp1"])
+                    sig["sl_locked"] = True
+                    events.append("LOCK")
             events.append("TP2")
             sig["status"] = "closed"
             sig["_closed_by"] = "TP2"
@@ -801,17 +807,12 @@ def journal_event(sig, event, price):
         )
         if event == "TP1":
             conn.execute("UPDATE trades SET tp1_hit=1, sl=? WHERE id=?", (sig["sl"], trade_id))
-        elif event == "BE":
+        elif event == "LOCK":
             conn.execute("UPDATE trades SET be_moved=1, sl=? WHERE id=?", (sig["sl"], trade_id))
         elif event in ("TP2", "SL", "EXPIRED"):
             direction = 1 if sig["side"] == "BUY" else -1
-            if event == "TP2":
-                result_pts = (sig["tp2"] - sig["entry"]) / POINT * direction
-            elif event == "SL":
-                result_pts = (sig["sl"] - sig["entry"]) / POINT * direction
-            else:
-                result_pts = 0.0
-            # If TP1 hit then BE stop, result is ~0 not full SL distance from original.
+            exit_px = sig["tp2"] if event == "TP2" else sig["sl"] if event == "SL" else sig["entry"]
+            result_pts = (exit_px - sig["entry"]) / POINT * direction if event != "EXPIRED" else 0.0
             conn.execute(
                 """
                 UPDATE trades
@@ -922,28 +923,72 @@ def fmt(price):
     return f"{price:.{DIGITS}f}"
 
 
+def price_move_usd(entry, exit_price, side):
+    """Signed $ move on the quote (ETH/BTC/XAU priced in USD)."""
+    direction = 1 if side == "BUY" else -1
+    return (float(exit_price) - float(entry)) * direction
+
+
+def pnl_usd(entry, exit_price, side):
+    """Estimated account $ using LOT_SIZE (override with env if your contract differs)."""
+    move = price_move_usd(entry, exit_price, side)
+    return move * USD_PER_PRICE_PER_LOT * LOT_SIZE
+
+
+def money(n):
+    sign = "+" if n >= 0 else ""
+    return f"{sign}${n:.2f}"
+
+
 def signal_message(sig):
     grade = sig.get("grade") or "SAFE"
     meta = GRADE_META.get(grade, GRADE_META["SAFE"])
     side_mark = "🟢" if sig["side"] == "BUY" else "🔴"
+    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], sig["side"])
+    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], sig["side"])
+    sl_usd = pnl_usd(sig["entry"], sig["sl"], sig["side"])
     return (
         f"{meta['mark']} {meta['title']}\n"
         f"{side_mark} {sig['side']} {SYMBOL}  (auto · M{SIGNAL_TF_MIN})\n"
         f"{meta['note']}\n"
         f"{sig['reason']}\n"
         f"Entry: {fmt(sig['entry'])}\n"
-        f"SL:  {fmt(sig['sl'])}  ({sig['sl_points']:.0f} pts)\n"
-        f"TP1: {fmt(sig['tp1'])}  ({sig['tp1_points']:.0f} pts · from forecast)\n"
-        f"TP2: {fmt(sig['tp2'])}  ({sig['tp2_points']:.0f} pts · from forecast)"
+        f"SL:  {fmt(sig['sl'])}  ({sig['sl_points']:.0f} pts)  risk ~{money(sl_usd)} @ {LOT_SIZE} lot\n"
+        f"TP1: {fmt(sig['tp1'])}  ({sig['tp1_points']:.0f} pts)  ~{money(tp1_usd)} @ {LOT_SIZE} lot\n"
+        f"TP2: {fmt(sig['tp2'])}  ({sig['tp2_points']:.0f} pts)  ~{money(tp2_usd)} @ {LOT_SIZE} lot\n"
+        f"After TP1, SL moves to TP1 to lock that gain."
     )
 
 
-EVENT_TEXT = {
-    "TP1": "TP1 hit ({side} {sym}) at {price}. Continuing toward TP2.",
-    "BE": "SL moved to BREAKEVEN ({price}). Trade can continue — move your stop to entry in MT5.",
-    "TP2": "TP2 hit ({side} {sym}) at {price}. Signal closed.",
-    "SL": "SL hit ({side} {sym}) at {price}. Signal closed.",
-}
+def event_message(sig, event, price):
+    side, sym = sig["side"], sig.get("symbol") or SYMBOL
+    gained = pnl_usd(sig["entry"], price, side)
+    if event == "TP1":
+        return (
+            f"TP1 hit ({side} {sym}) at {fmt(price)}\n"
+            f"Locked ~{money(gained)} @ {LOT_SIZE} lot\n"
+            f"Continuing toward TP2."
+        )
+    if event == "LOCK":
+        return (
+            f"SL moved to TP1 ({fmt(price)}) — profit locked\n"
+            f"Move your stop to {fmt(price)} in MT5.\n"
+            f"Floating lock ~{money(gained)} @ {LOT_SIZE} lot. Watching TP2."
+        )
+    if event == "TP2":
+        return (
+            f"TP2 hit ({side} {sym}) at {fmt(price)}\n"
+            f"Closed ~{money(gained)} @ {LOT_SIZE} lot\n"
+            f"Signal closed."
+        )
+    if event == "SL":
+        label = "breakeven/lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
+        return (
+            f"SL hit ({side} {sym}) at {fmt(price)} ({label})\n"
+            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
+            f"Signal closed."
+        )
+    return f"{event} ({side} {sym}) at {fmt(price)} ~{money(gained)}"
 
 
 def poll_telegram_commands(state):
@@ -1034,15 +1079,15 @@ def step(state):
             return
         try:
             for event in check_hits(sig, get_candles(1, 300)):
-                if event == "BE":
-                    price = sig["entry"]
+                if event == "LOCK":
+                    price = sig["sl"]  # already moved to TP1
                 elif event == "SL":
                     price = sig["sl"]
                 elif event == "TP1":
                     price = sig["tp1"]
                 else:
                     price = sig["tp2"]
-                send(EVENT_TEXT[event].format(side=sig["side"], sym=SYMBOL, price=fmt(price)))
+                send(event_message(sig, event, price))
                 journal_event(sig, event, price)
         except Exception as exc:
             log.warning("Could not check TP/SL while market status=%s: %s", market_open, exc)
@@ -1103,7 +1148,7 @@ def step(state):
             "time": pd.Timestamp.now(tz="UTC").isoformat(),
             "status": "open",
             "tp1_hit": False,
-            "be_moved": False,
+            "sl_locked": False,
             "reason": reason,
             "symbol": SYMBOL,
             "grade": level_pts.get("grade"),
@@ -1114,13 +1159,7 @@ def step(state):
         send(signal_message(sig))
         state["active"] = sig
         state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
-    elif NOTIFY_SKIPS:
-        send(
-            f"Scanning {SYMBOL} (M{SIGNAL_TF_MIN}) — no entry yet\n"
-            f"{reason}\n"
-            f"Still searching for a cleaner setup. /why for this again."
-        )
-        state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
+    # Skips stay in logs only — no Telegram spam every M5 candle.
     save_state(state)
 
 
