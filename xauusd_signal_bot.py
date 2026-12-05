@@ -5,8 +5,10 @@ Telegram signal bot for Exness MetaTrader.
 Kronos forecasts M5/M1 candles. A judge auto-sends BUY/SELL only on a clean
 setup, with fixed SL points and dynamic TPs. It never places the trade.
 
-Switch the watched symbol from Telegram:
-  /gold   /btc   /eth   /status   /help
+Switch from Telegram:
+  /gold   /btc   /eth   /m1   /m5   /status   /help
+
+BTC defaults to M1; gold and ETH default to M5. Change anytime with /m1 or /m5.
 
 Weekend: gold is usually closed; crypto CFDs stay open. When the current
 symbol closes, Telegram lists what is still open so you can pick one.
@@ -73,13 +75,17 @@ CRYPTO_SL_POINTS_FLOOR = int(os.getenv("CRYPTO_SL_POINTS_FLOOR", "1500"))
 MIN_TP1_POINTS = int(os.getenv("MIN_TP1_POINTS", "500"))
 MIN_TP2_POINTS = int(os.getenv("MIN_TP2_POINTS", "1000"))
 
+# Runtime-switchable chart TF. /m1 /m5 in Telegram, or defaults per symbol (BTC→M1).
 SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
 if SIGNAL_TF_MIN not in (1, 5):
     raise SystemExit("SIGNAL_TF_MIN must be 1 or 5")
 LOOKBACK = int(os.getenv("LOOKBACK", "400"))
-# M5: 8 candles ≈ 40 min (was 12 / 60 min — shorter horizon = fewer over-ambitious trades).
-PRED_LEN = int(os.getenv("PRED_LEN", "8" if SIGNAL_TF_MIN == 5 else "20"))
+PRED_LEN_M5 = int(os.getenv("PRED_LEN_M5", os.getenv("PRED_LEN", "8")))
+PRED_LEN_M1 = int(os.getenv("PRED_LEN_M1", "20"))
+PRED_LEN = PRED_LEN_M5 if SIGNAL_TF_MIN == 5 else PRED_LEN_M1
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
+# Default chart when you /btc /eth /gold (override later with /m1 or /m5).
+DEFAULT_TF = {"gold": 5, "xau": 5, "xauusd": 5, "btc": 1, "btcusd": 1, "eth": 5, "ethusd": 5}
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
 CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
 MIN_AGREE = float(os.getenv("MIN_AGREE", "0.65"))
@@ -168,13 +174,50 @@ def default_point_for(symbol):
 def choice_menu():
     return (
         "Pick what I should watch now:\n"
-        "/gold  — XAUUSD (closed on weekends)\n"
-        "/btc   — BTCUSD (usually open 24/7)\n"
-        "/eth   — ETHUSD (usually open 24/7)\n"
-        "/status — current symbol + market\n"
+        "/gold  — XAUUSD (M5 by default, weekends closed)\n"
+        "/btc   — BTCUSD (M1 by default, usually 24/7)\n"
+        "/eth   — ETHUSD (M5 by default, usually 24/7)\n"
+        f"/m1 /m5 — chart timeframe (now M{SIGNAL_TF_MIN})\n"
+        "/status — current symbol + market + TF\n"
         "/stats — win rates (sent + skipped setups)\n"
         "/backtest — last backtest result\n"
         "/help"
+    )
+
+
+def apply_timeframe(tf_min, state=None):
+    """Set M1 or M5 and matching Kronos horizon. Clears the scan cursor."""
+    global SIGNAL_TF_MIN, PRED_LEN
+    tf_min = int(tf_min)
+    if tf_min not in (1, 5):
+        raise ValueError("timeframe must be 1 or 5")
+    SIGNAL_TF_MIN = tf_min
+    PRED_LEN = PRED_LEN_M5 if tf_min == 5 else PRED_LEN_M1
+    if state is not None:
+        state["tf_min"] = tf_min
+        state["last_candle"] = None
+    log.info("Timeframe M%s · forecast next %s candles (~%s min)", tf_min, PRED_LEN, PRED_LEN * tf_min)
+
+
+def switch_timeframe(state, tf_min):
+    """Telegram /m1 or /m5 — keep the symbol, change the chart."""
+    tf_min = int(tf_min)
+    if tf_min == SIGNAL_TF_MIN:
+        send(
+            f"Already on M{SIGNAL_TF_MIN} ({SYMBOL}).\n"
+            f"Kronos next {PRED_LEN * SIGNAL_TF_MIN} min ({PRED_LEN} candles).\n\n"
+            f"{choice_menu()}"
+        )
+        return
+    old = SIGNAL_TF_MIN
+    apply_timeframe(tf_min, state)
+    # Drop an open signal so it is not managed on the wrong chart speed.
+    state["active"] = None
+    save_state(state)
+    send(
+        f"Chart M{old} → M{SIGNAL_TF_MIN} on {SYMBOL}\n"
+        f"Kronos next {PRED_LEN} × M{SIGNAL_TF_MIN} = {PRED_LEN * SIGNAL_TF_MIN} min\n"
+        f"Scanning the next closed M{SIGNAL_TF_MIN} candle."
     )
 
 
@@ -455,15 +498,20 @@ def switch_symbol(state, alias):
         send(f"Unknown symbol. Use /gold, /btc, or /eth.\n\n{choice_menu()}")
         return
     new_sym = SYMBOL_PRESETS[key].upper()
-    if new_sym == SYMBOL:
+    default_tf = DEFAULT_TF.get(key, 5)
+    if new_sym == SYMBOL and SIGNAL_TF_MIN == default_tf:
         status, detail = market_status()
-        send(f"Already on {SYMBOL}\n{status.upper()} — {detail}")
+        send(
+            f"Already on {SYMBOL} M{SIGNAL_TF_MIN}\n"
+            f"{status.upper()} — {detail}\n\n{choice_menu()}"
+        )
         return
 
     old = SYMBOL
+    old_tf = SIGNAL_TF_MIN
     SYMBOL = new_sym
+    apply_timeframe(default_tf, state)
     state["active"] = None
-    state["last_candle"] = None
     state["market_open"] = None
     state["symbol"] = SYMBOL
     save_state(state)
@@ -480,12 +528,14 @@ def switch_symbol(state, alias):
         hint = "Feed is flaky — retrying, not marking closed."
     else:
         hint = "This market is closed — pick another with /btc /eth /gold."
+    tf_note = f"M{old_tf} → M{SIGNAL_TF_MIN}" if old_tf != SIGNAL_TF_MIN else f"M{SIGNAL_TF_MIN}"
     send(
-        f"Switched {old} → {SYMBOL}\n"
+        f"Switched {old} → {SYMBOL} ({tf_note})\n"
         f"Data: {source}\n"
+        f"Chart: M{SIGNAL_TF_MIN} · Kronos next {PRED_LEN * SIGNAL_TF_MIN} min\n"
         f"1 point = {POINT} (SL {SL_POINTS} pts ≈ ${SL_POINTS * POINT:.2f} on price)\n"
         f"{status.upper()} — {detail}\n\n"
-        f"Auto entries continue on {SYMBOL}. {hint}"
+        f"Auto entries continue on {SYMBOL}. Change chart with /m1 or /m5. {hint}"
     )
 
 
@@ -1173,6 +1223,10 @@ def poll_telegram_commands(state):
         cmd = text.split()[0].split("@")[0].lower()
         if cmd in ("/gold", "/xau", "/xauusd", "/btc", "/btcusd", "/eth", "/ethusd"):
             switch_symbol(state, cmd)
+        elif cmd in ("/m1", "/1", "/tf1"):
+            switch_timeframe(state, 1)
+        elif cmd in ("/m5", "/5", "/tf5"):
+            switch_timeframe(state, 5)
         elif cmd in ("/status", "/now"):
             status, detail = market_status()
             alts = open_alternatives()
@@ -1180,7 +1234,8 @@ def poll_telegram_commands(state):
             if alts:
                 extra = "\nAlso open: " + ", ".join(f"/{k} ({s})" for k, s, _ in alts)
             send(
-                f"Watching {SYMBOL}\n"
+                f"Watching {SYMBOL} · M{SIGNAL_TF_MIN}\n"
+                f"Kronos next {PRED_LEN * SIGNAL_TF_MIN} min ({PRED_LEN} candles)\n"
                 f"{status.upper()} — {detail}\n"
                 f"Active signal: {state['active']['side'] if state.get('active') else 'none'}"
                 f"{extra}\n\n{choice_menu()}"
@@ -1189,12 +1244,12 @@ def poll_telegram_commands(state):
             send(
                 choice_menu()
                 + "\n\nThe bot only texts a BUY/SELL when a clean setup appears. "
-                "Between signals it keeps scanning each new M5 candle. "
-                "Send /status anytime."
+                f"It scans each new M{SIGNAL_TF_MIN} candle. "
+                "BTC starts on /m1; gold and ETH on /m5. Send /status anytime."
             )
         elif cmd in ("/why", "/last"):
-            last = state.get("last_skip") or "No scan yet — waiting for the next closed M5 candle."
-            send(f"Last scan on {SYMBOL}:\n{last}")
+            last = state.get("last_skip") or f"No scan yet — waiting for the next closed M{SIGNAL_TF_MIN} candle."
+            send(f"Last scan on {SYMBOL} M{SIGNAL_TF_MIN}:\n{last}")
         elif cmd in ("/stats", "/journal", "/db"):
             resolve_shadow_scans(state, force=True)
             send(stats_text())
@@ -1224,6 +1279,7 @@ def load_state():
 
 def save_state(state):
     state["symbol"] = SYMBOL
+    state["tf_min"] = SIGNAL_TF_MIN
     raw = json.dumps(state)
     JOURNAL.set_state(STATE_KEY, raw)
     try:
@@ -1390,6 +1446,11 @@ def main():
     state = load_state()
     if state.get("symbol"):
         SYMBOL = str(state["symbol"]).upper()
+    # Restore chart TF: saved state wins, else BTC→M1 / others→env default.
+    if state.get("tf_min") in (1, 5):
+        apply_timeframe(state["tf_min"], state)
+    elif is_btc():
+        apply_timeframe(1, state)
     ensure_mt5(force_symbol=True)
     source = f"MT5 ({SYMBOL})" if HAVE_MT5 else f"Yahoo {yahoo_ticker()} (not Exness prices)"
     status, detail = market_status()
