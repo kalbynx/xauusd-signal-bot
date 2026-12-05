@@ -27,10 +27,28 @@ On each new closed candle:
 
 ## Requirements
 
-- Windows (MetaTrader 5 Python package)
 - Python 3.11 or 3.12 (recommended)
-- MetaTrader 5 open and logged into Exness
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
+- **Local (best):** Windows + MetaTrader 5 open on Exness
+- **Railway / cloud:** Yahoo prices only (no MetaTrader). Fine for weekend crypto; gold prices will not match Exness exactly
+
+## Deploy on Railway
+
+1. New project → Deploy from GitHub → `kalbynx/xauusd-signal-bot`
+2. In Variables, set at least:
+
+```
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+SYMBOL=BTCUSD
+SIGNAL_TF_MIN=5
+KRONOS_SIZE=mini
+```
+
+3. Redeploy. Start command is already in `railway.toml` / `Procfile` (`python start.py`).
+4. In Telegram send `/btc` or `/eth` for weekend markets.
+
+First boot downloads Kronos-mini weights (can take a few minutes).
 
 ## Setup
 

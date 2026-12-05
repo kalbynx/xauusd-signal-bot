@@ -1,0 +1,10 @@
+.venv
+venv
+xau-venv
+__pycache__
+*.pyc
+.env
+state.json
+Kronos
+.git
+*.log
