@@ -4,6 +4,18 @@ Telegram alerts for gold (XAUUSD) using [Kronos](https://github.com/shiyu-coder/
 
 Leave `run.ps1` open. You do **not** need to ask for signals — Telegram gets them automatically when a perfect M5 (default) or M1 setup appears.
 
+### Pick the market from Telegram
+
+| Command | Watches |
+| --- | --- |
+| `/gold` | XAUUSD (closed on weekends) |
+| `/btc` | BTCUSD (usually open 24/7) |
+| `/eth` | ETHUSD (usually open 24/7) |
+| `/status` | current symbol + open/closed |
+| `/help` | show the menu |
+
+When gold closes, the bot lists what is still open and you tap `/btc` or `/eth`.
+
 On each new closed candle:
 
 1. Kronos forecasts the next ~1 hour (M5) or ~30 minutes (M1).

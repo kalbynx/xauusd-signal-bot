@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-XAU/USD Telegram signal bot.
+Telegram signal bot for Exness MetaTrader.
 
-Kronos forecasts the next 15-minute candles. A small judge accepts that
-forecast only when the direction is clear. The bot then sends BUY or SELL
-with a fixed stop and two take-profits. It never places the trade.
+Kronos forecasts M5/M1 candles. A judge auto-sends BUY/SELL only on a clean
+setup, with fixed SL points and dynamic TPs. It never places the trade.
 
-Data:
-  MetaTrader 5, if the terminal is open and logged into Exness.
-  Otherwise Yahoo gold futures (GC=F), which will not match Exness exactly.
+Switch the watched symbol from Telegram:
+  /gold   /btc   /eth   /status   /help
+
+Weekend: gold is usually closed; crypto CFDs stay open. When the current
+symbol closes, Telegram lists what is still open so you can pick one.
 """
 import json
 import logging
@@ -41,39 +42,51 @@ def _load_dotenv(path):
 _load_dotenv(os.path.join(BOT_DIR, ".env"))
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-SYMBOL = os.getenv("SYMBOL", "XAUUSD")  # Exness name in Market Watch, often XAUUSDm
+CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+
+# Canonical Exness names. Change here if your broker uses a suffix (XAUUSDm, BTCUSDm).
+SYMBOL_PRESETS = {
+    "gold": os.getenv("SYMBOL_GOLD", "XAUUSD"),
+    "xau": os.getenv("SYMBOL_GOLD", "XAUUSD"),
+    "xauusd": os.getenv("SYMBOL_GOLD", "XAUUSD"),
+    "btc": os.getenv("SYMBOL_BTC", "BTCUSD"),
+    "btcusd": os.getenv("SYMBOL_BTC", "BTCUSD"),
+    "eth": os.getenv("SYMBOL_ETH", "ETHUSD"),
+    "ethusd": os.getenv("SYMBOL_ETH", "ETHUSD"),
+}
+YAHOO_MAP = {
+    "XAUUSD": "GC=F",
+    "BTCUSD": "BTC-USD",
+    "ETHUSD": "ETH-USD",
+}
+
+SYMBOL = os.getenv("SYMBOL", SYMBOL_PRESETS["gold"]).strip().upper()
 POINT = float(os.getenv("POINT_SIZE", "0.01"))
 DIGITS = int(os.getenv("PRICE_DIGITS", "2"))
 
-SL_POINTS = int(os.getenv("SL_POINTS", "500"))  # fixed risk distance
-# TP is dynamic from Kronos. These are floors so a tiny forecast still has usable targets.
+SL_POINTS = int(os.getenv("SL_POINTS", "500"))
 MIN_TP1_POINTS = int(os.getenv("MIN_TP1_POINTS", "500"))
 MIN_TP2_POINTS = int(os.getenv("MIN_TP2_POINTS", "1000"))
 
-# M5 by default. Set SIGNAL_TF_MIN=1 for M1 (noisier, more CPU).
 SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
 if SIGNAL_TF_MIN not in (1, 5):
     raise SystemExit("SIGNAL_TF_MIN must be 1 or 5")
 LOOKBACK = int(os.getenv("LOOKBACK", "400"))
-# Horizon ~1 hour on M5 (12 bars) or ~30 minutes on M1 (30 bars).
 PRED_LEN = int(os.getenv("PRED_LEN", "12" if SIGNAL_TF_MIN == 5 else "30"))
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
-# "Perfect" entry bar: forecast must clear this move and agreement.
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
 MIN_AGREE = float(os.getenv("MIN_AGREE", "0.75"))
-MIN_RR = float(os.getenv("MIN_RR", "1.0"))  # predicted TP2 distance / SL distance
+MIN_RR = float(os.getenv("MIN_RR", "1.0"))
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
-# If the last Exness tick is older than this, treat gold as closed (weekends / daily break).
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
 KRONOS_REPO = os.getenv("KRONOS_REPO", os.path.join(BOT_DIR, "Kronos"))
 KRONOS_SIZE = os.getenv("KRONOS_SIZE", "mini").strip().lower()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("xau-bot")
+log = logging.getLogger("signal-bot")
 
 try:
     import MetaTrader5 as mt5
@@ -83,21 +96,51 @@ except ImportError:
 HAVE_MT5 = False
 PREDICTOR = None
 _mt5_warned = False
+_bound_symbol = None
+_tg_offset = None
+
+
+def yahoo_ticker(symbol=None):
+    sym = (symbol or SYMBOL).upper()
+    for key, ticker in YAHOO_MAP.items():
+        if sym.startswith(key) or key.startswith(sym[:6]):
+            return ticker
+    # BTCUSDm / ETHUSDm style names
+    if "BTC" in sym:
+        return "BTC-USD"
+    if "ETH" in sym:
+        return "ETH-USD"
+    if "XAU" in sym or "GOLD" in sym:
+        return "GC=F"
+    return "BTC-USD"
+
+
+def choice_menu():
+    return (
+        "Pick what I should watch now:\n"
+        "/gold  — XAUUSD (closed on weekends)\n"
+        "/btc   — BTCUSD (usually open 24/7)\n"
+        "/eth   — ETHUSD (usually open 24/7)\n"
+        "/status — current symbol + market\n"
+        "/help"
+    )
 
 
 # --------------------------------------------------------------------- data
-def ensure_mt5():
-    """Connect to a running MetaTrader terminal and read the symbol's point size."""
-    global HAVE_MT5, POINT, DIGITS, _mt5_warned
-    if HAVE_MT5:
-        return True
+def ensure_mt5(force_symbol=False):
+    """Connect to MetaTrader and bind the active SYMBOL's point size."""
+    global HAVE_MT5, POINT, DIGITS, _mt5_warned, _bound_symbol
     if mt5 is None:
         return False
-    if not mt5.initialize():
-        if not _mt5_warned:
-            log.warning("MT5 is not open (%s). Prices will come from Yahoo until it is.", mt5.last_error())
-            _mt5_warned = True
-        return False
+    if HAVE_MT5 and _bound_symbol == SYMBOL and not force_symbol:
+        return True
+    if not HAVE_MT5:
+        if not mt5.initialize():
+            if not _mt5_warned:
+                log.warning("MT5 is not open (%s). Prices will come from Yahoo.", mt5.last_error())
+                _mt5_warned = True
+            return False
+        HAVE_MT5 = True
     if not mt5.symbol_select(SYMBOL, True):
         log.error("Symbol %s is not in Market Watch.", SYMBOL)
         return False
@@ -107,32 +150,36 @@ def ensure_mt5():
         return False
     POINT = float(info.point)
     DIGITS = int(info.digits)
-    HAVE_MT5 = True
-    log.info("MT5 connected. %s point=%s digits=%s", SYMBOL, POINT, DIGITS)
+    _bound_symbol = SYMBOL
+    log.info("MT5 ready. %s point=%s digits=%s", SYMBOL, POINT, DIGITS)
     return True
 
 
-def get_candles(tf_min, n=200):
+def get_candles(tf_min, n=200, symbol=None):
     """Candles with time (UTC), open, high, low, close, volume."""
-    if HAVE_MT5:
+    sym = symbol or SYMBOL
+    if HAVE_MT5 and (symbol is None or symbol == SYMBOL):
         tf = {1: mt5.TIMEFRAME_M1, 5: mt5.TIMEFRAME_M5, 15: mt5.TIMEFRAME_M15}[tf_min]
-        rates = mt5.copy_rates_from_pos(SYMBOL, tf, 0, n)
+        if not mt5.symbol_select(sym, True):
+            raise RuntimeError(f"Cannot select {sym} in MT5")
+        rates = mt5.copy_rates_from_pos(sym, tf, 0, n)
         if rates is None or len(rates) == 0:
-            raise RuntimeError(f"MT5 returned no candles for {SYMBOL}")
+            raise RuntimeError(f"MT5 returned no candles for {sym}")
         df = pd.DataFrame(rates)
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
         df["volume"] = df["tick_volume"] if "tick_volume" in df.columns else 0.0
     else:
         import yfinance as yf
+        ticker = yahoo_ticker(sym)
         raw = yf.download(
-            "GC=F",
+            ticker,
             interval=f"{tf_min}m",
-            period="60d" if tf_min >= 15 else "5d",
+            period="60d" if tf_min >= 15 else "7d",
             progress=False,
             auto_adjust=True,
         )
         if raw.empty:
-            raise RuntimeError("Yahoo returned no candles (market closed?)")
+            raise RuntimeError(f"Yahoo returned no candles for {ticker}")
         raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
         raw = raw.rename(columns=str.lower).reset_index()
         raw = raw.rename(columns={raw.columns[0]: "time"})
@@ -155,59 +202,90 @@ def latest_price():
     return price, price
 
 
-def market_status():
-    """
-    Return (is_open, detail).
-    Prefers MetaTrader: trade disabled, or last tick older than STALE_TICK_SECONDS.
-    Without MT5, uses the age of the last Yahoo candle.
-    """
+def market_status_for(symbol):
+    """Return (is_open, detail) for one symbol."""
     now = pd.Timestamp.now(tz="UTC")
     if HAVE_MT5:
-        info = mt5.symbol_info(SYMBOL)
+        if not mt5.symbol_select(symbol, True):
+            return False, f"{symbol} not in Market Watch"
+        info = mt5.symbol_info(symbol)
         if info is None:
-            return False, f"{SYMBOL} not found in MetaTrader"
-        # 0 = SYMBOL_TRADE_MODE_DISABLED
+            return False, f"{symbol} not found in MetaTrader"
         if getattr(info, "trade_mode", None) == 0:
-            return False, f"{SYMBOL} trading disabled in MetaTrader"
-        tick = mt5.symbol_info_tick(SYMBOL)
+            return False, f"{symbol} trading disabled"
+        tick = mt5.symbol_info_tick(symbol)
         if tick is None or not tick.time:
-            return False, f"No live tick for {SYMBOL}"
+            return False, f"No live tick for {symbol}"
         age = (now - pd.Timestamp(tick.time, unit="s", tz="UTC")).total_seconds()
         if age > STALE_TICK_SECONDS:
-            mins = int(age // 60)
-            return False, f"Market closed — last {SYMBOL} tick was {mins} min ago"
-        return True, f"Market open — last tick {int(age)}s ago (bid {tick.bid})"
+            return False, f"{symbol} closed — last tick {int(age // 60)} min ago"
+        return True, f"{symbol} open — last tick {int(age)}s ago (bid {tick.bid})"
 
     try:
-        candles = get_candles(1, 5)
+        candles = get_candles(1, 5, symbol=symbol)
     except RuntimeError as exc:
-        return False, f"Market closed — {exc}"
+        return False, f"{symbol} closed — {exc}"
     last = pd.Timestamp(candles["time"].iloc[-1])
     if last.tzinfo is None:
         last = last.tz_localize("UTC")
     age = (now - last).total_seconds()
-    # Yahoo 1m bars can lag; treat > 20 minutes as closed.
-    if age > 20 * 60:
-        mins = int(age // 60)
-        return False, f"Market closed — last Yahoo gold candle was {mins} min ago"
-    return True, f"Market looks open on Yahoo (last candle {int(age)}s ago)"
+    # Crypto Yahoo can be continuous; gold/futures stale > 20 min means closed.
+    limit = 45 * 60 if yahoo_ticker(symbol) in ("BTC-USD", "ETH-USD") else 20 * 60
+    if age > limit:
+        return False, f"{symbol} closed — last Yahoo candle {int(age // 60)} min ago"
+    return True, f"{symbol} looks open on Yahoo (last candle {int(age)}s ago)"
+
+
+def market_status():
+    return market_status_for(SYMBOL)
+
+
+def open_alternatives():
+    """Which preset symbols look open right now (excluding the active one)."""
+    seen = []
+    open_list = []
+    for key in ("gold", "btc", "eth"):
+        sym = SYMBOL_PRESETS[key]
+        if sym in seen:
+            continue
+        seen.append(sym)
+        if sym == SYMBOL:
+            continue
+        is_open, detail = market_status_for(sym)
+        if is_open:
+            open_list.append((key, sym, detail))
+    return open_list
+
+
+def closed_message(detail):
+    alts = open_alternatives()
+    lines = [
+        f"Market closed for {SYMBOL}",
+        detail,
+        "No new BUY/SELL on this symbol until it opens again.",
+    ]
+    if alts:
+        lines.append("")
+        lines.append("Still open right now — pick one:")
+        for key, sym, alt_detail in alts:
+            lines.append(f"/{key}  →  {sym}  ({alt_detail})")
+    else:
+        lines.append("")
+        lines.append(choice_menu())
+    return "\n".join(lines)
 
 
 def sync_market_status(state):
-    """
-    Telegram once when the market closes, once when it reopens.
-    Returns True when trading/signals should continue.
-    """
+    """Telegram once when the market closes or reopens. Returns True if open."""
     open_now, detail = market_status()
     was_open = state.get("market_open")
-    log.info("market: %s | %s", "OPEN" if open_now else "CLOSED", detail)
+    log.info("market %s: %s | %s", SYMBOL, "OPEN" if open_now else "CLOSED", detail)
 
     if was_open is None:
-        # First check after startup: always tell the user the current state.
         if open_now:
             send(f"Market open\n{detail}")
         else:
-            send(f"Market closed\n{detail}\nNo new BUY/SELL until gold trades again.")
+            send(closed_message(detail))
         state["market_open"] = open_now
         save_state(state)
         return open_now
@@ -219,7 +297,7 @@ def sync_market_status(state):
         return True
 
     if (not open_now) and was_open:
-        send(f"Market closed\n{detail}\nNo new BUY/SELL until gold trades again.")
+        send(closed_message(detail))
         state["market_open"] = False
         save_state(state)
         return False
@@ -227,9 +305,42 @@ def sync_market_status(state):
     return open_now
 
 
+def switch_symbol(state, alias):
+    """Change the active symbol from a Telegram command. Clears any open signal."""
+    global SYMBOL
+    key = alias.strip().lower().lstrip("/")
+    if key not in SYMBOL_PRESETS:
+        send(f"Unknown symbol. Use /gold, /btc, or /eth.\n\n{choice_menu()}")
+        return
+    new_sym = SYMBOL_PRESETS[key].upper()
+    if new_sym == SYMBOL:
+        open_now, detail = market_status()
+        send(f"Already on {SYMBOL}\n{detail}")
+        return
+
+    old = SYMBOL
+    SYMBOL = new_sym
+    state["active"] = None
+    state["last_candle"] = None
+    state["market_open"] = None
+    state["symbol"] = SYMBOL
+    save_state(state)
+
+    ok = ensure_mt5(force_symbol=True)
+    source = f"MT5 ({SYMBOL})" if ok else f"Yahoo {yahoo_ticker()} (not Exness prices)"
+    open_now, detail = market_status()
+    send(
+        f"Switched {old} → {SYMBOL}\n"
+        f"Data: {source}\n"
+        f"1 point = {POINT} (SL {SL_POINTS} pts ≈ ${SL_POINTS * POINT:.2f} on price)\n"
+        f"{detail}\n\n"
+        f"Auto entries continue on {SYMBOL}. "
+        f"{'Ready.' if open_now else 'This market is closed — pick another with /btc /eth /gold.'}"
+    )
+
+
 # --------------------------------------------------------------- kronos judge
 def load_kronos():
-    """Load the published Kronos weights once. They do not update from this bot."""
     global PREDICTOR
     if not os.path.isdir(KRONOS_REPO):
         sys.exit(
@@ -257,10 +368,6 @@ def load_kronos():
 
 
 def forecast(df):
-    """Forecast the next PRED_LEN closed-candle steps.
-
-    Returns (last_close, pred_df, candle_time, last_closed_row).
-    """
     closed = df.iloc[:-1].tail(LOOKBACK).reset_index(drop=True)
     if len(closed) < LOOKBACK:
         raise RuntimeError(f"Need {LOOKBACK} closed candles, have {len(closed)}")
@@ -284,7 +391,6 @@ def forecast(df):
 
 
 def candle_confirms(side, last_candle):
-    """Last closed M1/M5 bar must already lean the same way as the forecast."""
     o, c = float(last_candle["open"]), float(last_candle["close"])
     if side == "BUY":
         return c > o
@@ -292,14 +398,6 @@ def candle_confirms(side, last_candle):
 
 
 def judge(last_close, pred, last_candle):
-    """
-    Auto-send only a "perfect" entry:
-      1. Forecast ends at least MIN_MOVE_POINTS away.
-      2. At least MIN_AGREE of forecast candles close on that side.
-      3. Forecast adverse move is smaller than the predicted move.
-      4. Last closed M1/M5 candle confirms the same direction.
-      5. Dynamic TP2 / SL reward-to-risk is at least MIN_RR.
-    """
     closes = pred["close"].astype(float)
     highs = pred["high"].astype(float)
     lows = pred["low"].astype(float)
@@ -320,7 +418,6 @@ def judge(last_close, pred, last_candle):
 
     agree = with_it / len(closes)
     move = abs(end_pts)
-    # Prefer the forecast extreme in the trade direction; never below the floor.
     tp2_pts = max(target_pts, move, MIN_TP2_POINTS)
     tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS)
     if tp1_pts > tp2_pts:
@@ -354,10 +451,6 @@ def make_levels(side, entry, level_pts):
 
 
 def check_hits(sig, candles):
-    """
-    Walk 1-minute candles after the signal.
-    If one candle touches both the stop and a target, the stop wins.
-    """
     buy = sig["side"] == "BUY"
     start = pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)
     events = []
@@ -422,28 +515,82 @@ EVENT_TEXT = {
 }
 
 
+def poll_telegram_commands(state):
+    """Read Telegram chats and switch symbol when you send /btc /eth /gold."""
+    global _tg_offset
+    if not TOKEN:
+        return
+    params = {"timeout": 0, "allowed_updates": ["message"]}
+    if _tg_offset is not None:
+        params["offset"] = _tg_offset
+    try:
+        response = requests.get(
+            f"https://api.telegram.org/bot{TOKEN}/getUpdates",
+            params=params,
+            timeout=20,
+        )
+        response.raise_for_status()
+        updates = response.json().get("result", [])
+    except requests.RequestException as exc:
+        log.warning("Telegram getUpdates failed: %s", exc)
+        return
+
+    for update in updates:
+        _tg_offset = update["update_id"] + 1
+        message = update.get("message") or {}
+        chat = message.get("chat") or {}
+        if str(chat.get("id", "")) != CHAT_ID:
+            continue
+        text = (message.get("text") or "").strip()
+        if not text:
+            continue
+        cmd = text.split()[0].split("@")[0].lower()
+        if cmd in ("/gold", "/xau", "/xauusd", "/btc", "/btcusd", "/eth", "/ethusd"):
+            switch_symbol(state, cmd)
+        elif cmd in ("/status", "/now"):
+            open_now, detail = market_status()
+            alts = open_alternatives()
+            extra = ""
+            if alts:
+                extra = "\nAlso open: " + ", ".join(f"/{k} ({s})" for k, s, _ in alts)
+            send(
+                f"Watching {SYMBOL}\n"
+                f"{'OPEN' if open_now else 'CLOSED'} — {detail}\n"
+                f"Active signal: {state['active']['side'] if state.get('active') else 'none'}"
+                f"{extra}\n\n{choice_menu()}"
+            )
+        elif cmd in ("/help", "/start", "/symbols", "/menu"):
+            send(choice_menu())
+
+
 # -------------------------------------------------------------------- state
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as handle:
             return json.load(handle)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"active": None, "last_candle": None, "market_open": None}
+        return {"active": None, "last_candle": None, "market_open": None, "symbol": SYMBOL}
 
 
 def save_state(state):
+    state["symbol"] = SYMBOL
     with open(STATE_FILE, "w", encoding="utf-8") as handle:
         json.dump(state, handle)
 
 
 # --------------------------------------------------------------------- loop
 def step(state):
+    poll_telegram_commands(state)
     ensure_mt5()
     market_open = sync_market_status(state)
 
-    # Still watch an open signal for TP/SL if we have candles, even near the close.
     sig = state.get("active")
     if sig:
+        # Ignore leftover signals from a previous symbol after a switch.
+        if sig.get("symbol") and sig["symbol"] != SYMBOL:
+            state["active"] = None
+            save_state(state)
+            return
         try:
             for event in check_hits(sig, get_candles(1, 300)):
                 price = sig["sl"] if event == "SL" else sig["tp1" if event == "TP1" else "tp2"]
@@ -482,6 +629,7 @@ def step(state):
             "status": "open",
             "tp1_hit": False,
             "reason": reason,
+            "symbol": SYMBOL,
         }
         send(signal_message(sig))
         state["active"] = sig
@@ -489,24 +637,27 @@ def step(state):
 
 
 def main():
+    global SYMBOL
     if not TOKEN or not CHAT_ID:
         sys.exit("Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID first.")
     load_kronos()
-    ensure_mt5()
-    source = f"MT5 ({SYMBOL})" if HAVE_MT5 else "Yahoo GC=F (not Exness prices)"
-    send(
-        f"XAU/USD bot started — auto entries ON\n"
-        f"Data: {source}\n"
-        f"Chart: M{SIGNAL_TF_MIN} (set SIGNAL_TF_MIN=1 for M1)\n"
-        f"Brain: Kronos-{KRONOS_SIZE}, {SAMPLE_COUNT} paths, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
-        f"Perfect entry only: last candle confirms, "
-        f">={int(MIN_AGREE * 100)}% forecast agreement, "
-        f"move >={MIN_MOVE_POINTS} pts, RR>={MIN_RR}\n"
-        f"SL fixed {SL_POINTS} pts (${SL_POINTS * POINT:.2f}). "
-        f"TP1/TP2 come from the forecast (floors {MIN_TP1_POINTS}/{MIN_TP2_POINTS} pts).\n"
-        f"Leave this running — Telegram gets entries without you asking."
-    )
     state = load_state()
+    if state.get("symbol"):
+        SYMBOL = str(state["symbol"]).upper()
+    ensure_mt5(force_symbol=True)
+    source = f"MT5 ({SYMBOL})" if HAVE_MT5 else f"Yahoo {yahoo_ticker()} (not Exness prices)"
+    open_now, detail = market_status()
+    send(
+        f"Signal bot started — auto entries ON\n"
+        f"Watching: {SYMBOL}\n"
+        f"Data: {source}\n"
+        f"Chart: M{SIGNAL_TF_MIN}\n"
+        f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
+        f"SL {SL_POINTS} pts (≈ ${SL_POINTS * POINT:.2f}). TP1/TP2 from forecast.\n"
+        f"{detail}\n\n"
+        f"{choice_menu()}"
+    )
+    state["market_open"] = None  # force a fresh open/closed notice after start
     while True:
         try:
             step(state)
