@@ -14,8 +14,10 @@ symbol closes, Telegram lists what is still open so you can pick one.
 import json
 import logging
 import os
+import sqlite3
 import sys
 import time
+import uuid
 
 import pandas as pd
 import requests
@@ -64,7 +66,10 @@ SYMBOL = os.getenv("SYMBOL", SYMBOL_PRESETS["gold"]).strip().upper()
 POINT = float(os.getenv("POINT_SIZE", "0.01"))
 DIGITS = int(os.getenv("PRICE_DIGITS", "2"))
 
-SL_POINTS = int(os.getenv("SL_POINTS", "500"))
+SL_POINTS = int(os.getenv("SL_POINTS", "500"))  # gold default (~$5 when point=0.01)
+# ETH/BTC: 500 pts was too tight ($5) and got wicked out. Use % of price instead.
+CRYPTO_SL_PCT = float(os.getenv("CRYPTO_SL_PCT", "0.012"))  # 1.2% of entry
+CRYPTO_SL_POINTS_FLOOR = int(os.getenv("CRYPTO_SL_POINTS_FLOOR", "1500"))
 MIN_TP1_POINTS = int(os.getenv("MIN_TP1_POINTS", "500"))
 MIN_TP2_POINTS = int(os.getenv("MIN_TP2_POINTS", "1000"))
 
@@ -75,18 +80,23 @@ LOOKBACK = int(os.getenv("LOOKBACK", "400"))
 PRED_LEN = int(os.getenv("PRED_LEN", "12" if SIGNAL_TF_MIN == 5 else "30"))
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
-# Crypto forecasts are noisier — slightly easier bar than gold unless overridden.
 CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
 MIN_AGREE = float(os.getenv("MIN_AGREE", "0.65"))
 MIN_RR = float(os.getenv("MIN_RR", "1.0"))
-# Telegram: tell you each time a candle was scanned but skipped (so silence ≠ dead bot).
-NOTIFY_SKIPS = os.getenv("NOTIFY_SKIPS", "1").strip() not in ("0", "false", "False", "no")
-HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "20"))
+NOTIFY_SKIPS = os.getenv("NOTIFY_SKIPS", "0").strip() not in ("0", "false", "False", "no")
+HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "30"))
+# After an SL, wait before the next entry (stops chase/revenge signals).
+COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
+# After TP1, move stop to entry so the trade can continue to TP2 without full loss.
+MOVE_SL_TO_BE_AFTER_TP1 = os.getenv("MOVE_SL_TO_BE_AFTER_TP1", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
+DB_FILE = os.getenv("DB_FILE", os.path.join(BOT_DIR, "trades.db"))
 KRONOS_REPO = os.getenv("KRONOS_REPO", os.path.join(BOT_DIR, "Kronos"))
 KRONOS_SIZE = os.getenv("KRONOS_SIZE", "mini").strip().lower()
 
@@ -513,23 +523,32 @@ def candle_confirms(side, last_candle):
     return c < o
 
 
-def grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed):
+def sl_points_for(entry):
+    """Wider stops on crypto — 500 pts (~$5) was getting wicked out on ETH."""
+    if is_crypto():
+        pct_pts = (abs(float(entry)) * CRYPTO_SL_PCT) / POINT
+        return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
+    return SL_POINTS
+
+
+def grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts):
     """
     Label confidence only — not a promise the trade will win.
-      GUARANTEED = strongest Kronos alignment
+      GUARANTEED = strongest Kronos alignment vs the real stop size
       SAFE       = solid setup
       RISKY      = weak / borderline, still directional
     """
     if not confirmed or move <= 0 or rr < 0.8:
         return None
 
-    adverse_ok_guaranteed = adverse_pts <= max(max_adverse * 0.35, need_move * 0.25)
-    adverse_ok_safe = adverse_pts <= max(max_adverse * 0.7, need_move * 0.5)
+    adverse_ok_guaranteed = adverse_pts <= max(sl_pts * 0.35, need_move * 0.25)
+    adverse_ok_safe = adverse_pts <= max(sl_pts * 0.7, need_move * 0.5)
     adverse_ok_risky = adverse_pts <= max_adverse * 1.15
 
+    # GUARANTEED must clear well beyond the actual stop, not a tiny 500-pt toy stop.
     if (
-        agree >= 0.90
-        and move >= need_move * 1.5
+        agree >= 0.92
+        and move >= max(need_move * 1.5, sl_pts * 1.5)
         and adverse_ok_guaranteed
         and rr >= 2.0
         and confirmed
@@ -537,7 +556,7 @@ def grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed)
         return "GUARANTEED"
     if (
         agree >= 0.75
-        and move >= need_move
+        and move >= max(need_move, sl_pts * 0.8)
         and adverse_ok_safe
         and rr >= 1.2
         and confirmed
@@ -602,28 +621,30 @@ def judge(last_close, pred, last_candle):
 
     agree = with_it / len(closes)
     move = abs(end_pts)
-    tp2_pts = max(target_pts, move, MIN_TP2_POINTS)
-    tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS)
+    sl_pts = sl_points_for(last_close)
+    tp2_pts = max(target_pts, move, MIN_TP2_POINTS, sl_pts)
+    tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS, sl_pts * 0.5)
     if tp1_pts > tp2_pts:
         tp1_pts = tp2_pts
-    rr = tp2_pts / SL_POINTS if SL_POINTS else 0
+    rr = tp2_pts / sl_pts if sl_pts else 0
 
-    # Gold: adverse scale vs predicted move. Crypto: vs stop distance.
-    max_adverse = (SL_POINTS * 2) if is_crypto() else max(move, SL_POINTS)
+    max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
     need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
     confirmed = candle_confirms(side, last_candle)
-    grade = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed)
+    grade = grade_entry(
+        agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts
+    )
 
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
         f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it "
-        f"({agree:.0%}), adverse {adverse_pts:.0f}, RR {rr:.2f}, "
+        f"({agree:.0%}), adverse {adverse_pts:.0f}, SL {sl_pts} pts, RR {rr:.2f}, "
         f"candle {'OK' if confirmed else 'NO'}"
     )
     levels = {
         "tp1_points": tp1_pts,
         "tp2_points": tp2_pts,
-        "sl_points": SL_POINTS,
+        "sl_points": sl_pts,
         "grade": grade,
         "agree": agree,
         "rr": rr,
@@ -648,28 +669,236 @@ def make_levels(side, entry, level_pts):
 
 
 def check_hits(sig, candles):
+    """
+    Prefer TP before SL on the same candle so a spike that tags TP1 can continue.
+    After TP1, optionally move SL to breakeven so the trade can run to TP2.
+    """
     buy = sig["side"] == "BUY"
     start = pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)
     events = []
     for _, candle in candles[candles["time"] >= start].iterrows():
-        sl_hit = candle["low"] <= sig["sl"] if buy else candle["high"] >= sig["sl"]
         tp1_hit = candle["high"] >= sig["tp1"] if buy else candle["low"] <= sig["tp1"]
         tp2_hit = candle["high"] >= sig["tp2"] if buy else candle["low"] <= sig["tp2"]
+        sl_hit = candle["low"] <= sig["sl"] if buy else candle["high"] >= sig["sl"]
+
+        if tp1_hit and not sig.get("tp1_hit"):
+            sig["tp1_hit"] = True
+            events.append("TP1")
+            if MOVE_SL_TO_BE_AFTER_TP1 and not sig.get("be_moved"):
+                sig["sl"] = float(sig["entry"])
+                sig["be_moved"] = True
+                events.append("BE")
+
+        if tp2_hit:
+            if not sig.get("tp1_hit"):
+                sig["tp1_hit"] = True
+                events.append("TP1")
+                if MOVE_SL_TO_BE_AFTER_TP1 and not sig.get("be_moved"):
+                    sig["sl"] = float(sig["entry"])
+                    sig["be_moved"] = True
+                    events.append("BE")
+            events.append("TP2")
+            sig["status"] = "closed"
+            sig["_closed_by"] = "TP2"
+            break
+
         if sl_hit:
             events.append("SL")
             sig["status"] = "closed"
-            break
-        if tp1_hit and not sig["tp1_hit"]:
-            sig["tp1_hit"] = True
-            events.append("TP1")
-        if tp2_hit:
-            if not sig["tp1_hit"]:
-                sig["tp1_hit"] = True
-                events.append("TP1")
-            events.append("TP2")
-            sig["status"] = "closed"
+            sig["_closed_by"] = "SL"
             break
     return events
+
+
+# ------------------------------------------------------------------ journal
+def db():
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trades (
+            id TEXT PRIMARY KEY,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            grade TEXT,
+            entry REAL,
+            sl REAL,
+            tp1 REAL,
+            tp2 REAL,
+            sl_points REAL,
+            tp1_points REAL,
+            tp2_points REAL,
+            agree REAL,
+            rr REAL,
+            reason TEXT,
+            outcome TEXT,
+            tp1_hit INTEGER DEFAULT 0,
+            be_moved INTEGER DEFAULT 0,
+            result_pts REAL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_id TEXT NOT NULL,
+            at TEXT NOT NULL,
+            event TEXT NOT NULL,
+            price REAL,
+            FOREIGN KEY(trade_id) REFERENCES trades(id)
+        )
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def journal_open(sig):
+    trade_id = sig.get("id") or str(uuid.uuid4())
+    sig["id"] = trade_id
+    with db() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO trades (
+                id, opened_at, symbol, side, grade, entry, sl, tp1, tp2,
+                sl_points, tp1_points, tp2_points, agree, rr, reason, outcome
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trade_id,
+                sig["time"],
+                sig.get("symbol") or SYMBOL,
+                sig["side"],
+                sig.get("grade"),
+                sig["entry"],
+                sig["sl"],
+                sig["tp1"],
+                sig["tp2"],
+                sig.get("sl_points"),
+                sig.get("tp1_points"),
+                sig.get("tp2_points"),
+                sig.get("agree"),
+                sig.get("rr"),
+                sig.get("reason"),
+                "open",
+            ),
+        )
+        conn.commit()
+    return trade_id
+
+
+def journal_event(sig, event, price):
+    trade_id = sig.get("id")
+    if not trade_id:
+        return
+    now = pd.Timestamp.now(tz="UTC").isoformat()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO events (trade_id, at, event, price) VALUES (?, ?, ?, ?)",
+            (trade_id, now, event, price),
+        )
+        if event == "TP1":
+            conn.execute("UPDATE trades SET tp1_hit=1, sl=? WHERE id=?", (sig["sl"], trade_id))
+        elif event == "BE":
+            conn.execute("UPDATE trades SET be_moved=1, sl=? WHERE id=?", (sig["sl"], trade_id))
+        elif event in ("TP2", "SL", "EXPIRED"):
+            direction = 1 if sig["side"] == "BUY" else -1
+            if event == "TP2":
+                result_pts = (sig["tp2"] - sig["entry"]) / POINT * direction
+            elif event == "SL":
+                result_pts = (sig["sl"] - sig["entry"]) / POINT * direction
+            else:
+                result_pts = 0.0
+            # If TP1 hit then BE stop, result is ~0 not full SL distance from original.
+            conn.execute(
+                """
+                UPDATE trades
+                SET closed_at=?, outcome=?, result_pts=?, sl=?
+                WHERE id=?
+                """,
+                (now, event, result_pts, sig["sl"], trade_id),
+            )
+        conn.commit()
+
+
+def stats_text(limit=50):
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT grade, outcome, result_pts, side, symbol, opened_at
+            FROM trades
+            WHERE outcome IS NOT NULL AND outcome != 'open'
+            ORDER BY opened_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        by_grade = conn.execute(
+            """
+            SELECT grade,
+                   COUNT(*) as n,
+                   SUM(CASE WHEN outcome='TP2' THEN 1 ELSE 0 END) as tp2,
+                   SUM(CASE WHEN outcome='SL' THEN 1 ELSE 0 END) as sl,
+                   SUM(CASE WHEN outcome='EXPIRED' THEN 1 ELSE 0 END) as exp,
+                   AVG(result_pts) as avg_pts
+            FROM trades
+            WHERE outcome IS NOT NULL AND outcome != 'open'
+            GROUP BY grade
+            """
+        ).fetchall()
+    if not rows:
+        return "No closed trades in the database yet."
+    lines = ["Trade journal (closed)", ""]
+    for grade, n, tp2, sl, exp, avg_pts in by_grade:
+        wins = tp2 or 0
+        losses = sl or 0
+        decided = wins + losses
+        wr = (100.0 * wins / decided) if decided else 0.0
+        lines.append(
+            f"{grade or '?'}: {n} trades | TP2 {wins} / SL {losses} | "
+            f"win rate {wr:.0f}% | avg {avg_pts or 0:.0f} pts"
+        )
+    lines.append("")
+    lines.append("Last few:")
+    for grade, outcome, result_pts, side, symbol, opened_at in rows[:8]:
+        lines.append(
+            f"- {opened_at[:16]} {grade} {side} {symbol} → {outcome} ({result_pts or 0:+.0f} pts)"
+        )
+    lines.append("\nSend /stats anytime. The bot learns thresholds from this log over time.")
+    return "\n".join(lines)
+
+
+def maybe_tune_from_journal():
+    """
+    Soft learning: if GUARANTEED win rate is poor, raise the bar in-process.
+    Does not retrain Kronos — only our grade gates.
+    """
+    global MIN_AGREE
+    with db() as conn:
+        row = conn.execute(
+            """
+            SELECT
+              SUM(CASE WHEN outcome='TP2' THEN 1 ELSE 0 END) as wins,
+              SUM(CASE WHEN outcome='SL' THEN 1 ELSE 0 END) as losses
+            FROM trades
+            WHERE grade='GUARANTEED' AND outcome IN ('TP2','SL')
+            """
+        ).fetchone()
+    if not row:
+        return
+    wins, losses = row[0] or 0, row[1] or 0
+    total = wins + losses
+    if total < 8:
+        return
+    wr = wins / total
+    if wr < 0.40 and MIN_AGREE < 0.80:
+        MIN_AGREE = min(0.80, MIN_AGREE + 0.05)
+        log.info("Tune: GUARANTEED WR %.0f%% — raised MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
+    elif wr > 0.55 and MIN_AGREE > 0.60:
+        MIN_AGREE = max(0.60, MIN_AGREE - 0.02)
+        log.info("Tune: GUARANTEED WR %.0f%% — eased MIN_AGREE to %.2f", wr * 100, MIN_AGREE)
 
 
 # ----------------------------------------------------------------- telegram
@@ -710,7 +939,8 @@ def signal_message(sig):
 
 
 EVENT_TEXT = {
-    "TP1": "TP1 hit ({side} {sym}) at {price}. Still watching TP2 and the stop.",
+    "TP1": "TP1 hit ({side} {sym}) at {price}. Continuing toward TP2.",
+    "BE": "SL moved to BREAKEVEN ({price}). Trade can continue — move your stop to entry in MT5.",
     "TP2": "TP2 hit ({side} {sym}) at {price}. Signal closed.",
     "SL": "SL hit ({side} {sym}) at {price}. Signal closed.",
 }
@@ -770,6 +1000,8 @@ def poll_telegram_commands(state):
         elif cmd in ("/why", "/last"):
             last = state.get("last_skip") or "No scan yet — waiting for the next closed M5 candle."
             send(f"Last scan on {SYMBOL}:\n{last}")
+        elif cmd in ("/stats", "/journal", "/db"):
+            send(stats_text())
 
 
 # -------------------------------------------------------------------- state
@@ -802,21 +1034,40 @@ def step(state):
             return
         try:
             for event in check_hits(sig, get_candles(1, 300)):
-                price = sig["sl"] if event == "SL" else sig["tp1" if event == "TP1" else "tp2"]
+                if event == "BE":
+                    price = sig["entry"]
+                elif event == "SL":
+                    price = sig["sl"]
+                elif event == "TP1":
+                    price = sig["tp1"]
+                else:
+                    price = sig["tp2"]
                 send(EVENT_TEXT[event].format(side=sig["side"], sym=SYMBOL, price=fmt(price)))
+                journal_event(sig, event, price)
         except Exception as exc:
             log.warning("Could not check TP/SL while market status=%s: %s", market_open, exc)
         age_h = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 3600
         if sig["status"] != "closed" and age_h > EXPIRE_HOURS:
             send(f"Signal expired after {EXPIRE_HOURS}h ({sig['side']} {SYMBOL}). No SL or TP hit.")
+            journal_event(sig, "EXPIRED", sig["entry"])
             sig["status"] = "closed"
         if sig["status"] == "closed":
+            mins = 5 if sig.get("_closed_by") == "TP2" else COOLDOWN_MINUTES
+            state["cooldown_until"] = (
+                pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
+            ).isoformat()
             state["active"] = None
+            maybe_tune_from_journal()
         save_state(state)
         return
 
     if not market_open:
         maybe_heartbeat(state, "Market closed for this symbol — not scanning entries.")
+        return
+
+    cool = state.get("cooldown_until")
+    if cool and pd.Timestamp.now(tz="UTC") < pd.Timestamp(cool):
+        maybe_heartbeat(state, f"Cooldownoldown until {cool} — waiting after last trade.")
         return
 
     df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
@@ -838,6 +1089,13 @@ def step(state):
     if side and level_pts:
         bid, ask = latest_price()
         entry = ask if side == "BUY" else bid
+        # Recompute SL from live entry (crypto % stop).
+        level_pts = dict(level_pts)
+        level_pts["sl_points"] = sl_points_for(entry)
+        # Keep RR honest vs final stop.
+        if level_pts["tp2_points"] < level_pts["sl_points"]:
+            level_pts["tp2_points"] = level_pts["sl_points"]
+            level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
         sig = {
             "side": side,
             "entry": entry,
@@ -845,10 +1103,14 @@ def step(state):
             "time": pd.Timestamp.now(tz="UTC").isoformat(),
             "status": "open",
             "tp1_hit": False,
+            "be_moved": False,
             "reason": reason,
             "symbol": SYMBOL,
             "grade": level_pts.get("grade"),
+            "agree": level_pts.get("agree"),
+            "rr": level_pts.get("rr"),
         }
+        journal_open(sig)
         send(signal_message(sig))
         state["active"] = sig
         state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()

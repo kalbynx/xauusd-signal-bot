@@ -16,6 +16,14 @@ Leave `run.ps1` open. You do **not** need to ask for signals — Telegram gets t
 
 When gold closes, the bot lists what is still open and you tap `/btc` or `/eth`.
 
+`/stats` shows win rate from the SQLite trade journal (`trades.db`).
+
+### Trade management
+
+- Crypto stops use **~1.2% of price** (not a tiny 500-point/$5 stop).
+- When **TP1** hits, SL moves to **breakeven** so the trade can continue to TP2.
+- After an SL, a short **cooldown** blocks revenge re-entries.
+
 On each new closed candle:
 
 1. Kronos forecasts the next ~1 hour (M5) or ~30 minutes (M1).

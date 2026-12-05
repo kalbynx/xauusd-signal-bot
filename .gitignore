@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 state.json
+trades.db
 __pycache__/
 *.pyc
 .venv/
