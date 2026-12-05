@@ -93,6 +93,15 @@ python xauusd_signal_bot.py
 
 Leave that window and MetaTrader open. The first start downloads Kronos-mini weights from Hugging Face. After that it polls every 30 seconds and forecasts once per new closed 15-minute candle.
 
+## Market closed alerts
+
+On startup, and whenever the status changes, Telegram gets either:
+
+- `Market closed` — no new BUY/SELL until gold trades again
+- `Market open` / `Market open again`
+
+With MetaTrader, closed means trading is disabled or the last tick is older than 3 minutes. Without MT5, it uses a stale Yahoo candle.
+
 ## How signals are judged
 
 Kronos does not say BUY/SELL. The bot accepts a forecast only when:

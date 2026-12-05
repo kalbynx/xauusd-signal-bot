@@ -59,6 +59,8 @@ MIN_AGREE = 0.60        # share of forecast candles that must agree with the dir
 
 POLL_SECONDS = 30
 EXPIRE_HOURS = 12
+# If the last Exness tick is older than this, treat gold as closed (weekends / daily break).
+STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
 KRONOS_REPO = os.getenv("KRONOS_REPO", os.path.join(BOT_DIR, "Kronos"))
 KRONOS_SIZE = os.getenv("KRONOS_SIZE", "mini").strip().lower()
@@ -144,6 +146,78 @@ def latest_price():
         return float(tick.bid), float(tick.ask)
     price = float(get_candles(1, 5)["close"].iloc[-1])
     return price, price
+
+
+def market_status():
+    """
+    Return (is_open, detail).
+    Prefers MetaTrader: trade disabled, or last tick older than STALE_TICK_SECONDS.
+    Without MT5, uses the age of the last Yahoo candle.
+    """
+    now = pd.Timestamp.now(tz="UTC")
+    if HAVE_MT5:
+        info = mt5.symbol_info(SYMBOL)
+        if info is None:
+            return False, f"{SYMBOL} not found in MetaTrader"
+        # 0 = SYMBOL_TRADE_MODE_DISABLED
+        if getattr(info, "trade_mode", None) == 0:
+            return False, f"{SYMBOL} trading disabled in MetaTrader"
+        tick = mt5.symbol_info_tick(SYMBOL)
+        if tick is None or not tick.time:
+            return False, f"No live tick for {SYMBOL}"
+        age = (now - pd.Timestamp(tick.time, unit="s", tz="UTC")).total_seconds()
+        if age > STALE_TICK_SECONDS:
+            mins = int(age // 60)
+            return False, f"Market closed — last {SYMBOL} tick was {mins} min ago"
+        return True, f"Market open — last tick {int(age)}s ago (bid {tick.bid})"
+
+    try:
+        candles = get_candles(1, 5)
+    except RuntimeError as exc:
+        return False, f"Market closed — {exc}"
+    last = pd.Timestamp(candles["time"].iloc[-1])
+    if last.tzinfo is None:
+        last = last.tz_localize("UTC")
+    age = (now - last).total_seconds()
+    # Yahoo 1m bars can lag; treat > 20 minutes as closed.
+    if age > 20 * 60:
+        mins = int(age // 60)
+        return False, f"Market closed — last Yahoo gold candle was {mins} min ago"
+    return True, f"Market looks open on Yahoo (last candle {int(age)}s ago)"
+
+
+def sync_market_status(state):
+    """
+    Telegram once when the market closes, once when it reopens.
+    Returns True when trading/signals should continue.
+    """
+    open_now, detail = market_status()
+    was_open = state.get("market_open")
+    log.info("market: %s | %s", "OPEN" if open_now else "CLOSED", detail)
+
+    if was_open is None:
+        # First check after startup: always tell the user the current state.
+        if open_now:
+            send(f"Market open\n{detail}")
+        else:
+            send(f"Market closed\n{detail}\nNo new BUY/SELL until gold trades again.")
+        state["market_open"] = open_now
+        save_state(state)
+        return open_now
+
+    if open_now and not was_open:
+        send(f"Market open again\n{detail}")
+        state["market_open"] = True
+        save_state(state)
+        return True
+
+    if (not open_now) and was_open:
+        send(f"Market closed\n{detail}\nNo new BUY/SELL until gold trades again.")
+        state["market_open"] = False
+        save_state(state)
+        return False
+
+    return open_now
 
 
 # --------------------------------------------------------------- kronos judge
@@ -317,7 +391,7 @@ def load_state():
         with open(STATE_FILE, encoding="utf-8") as handle:
             return json.load(handle)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"active": None, "last_candle": None}
+        return {"active": None, "last_candle": None, "market_open": None}
 
 
 def save_state(state):
@@ -328,13 +402,17 @@ def save_state(state):
 # --------------------------------------------------------------------- loop
 def step(state):
     ensure_mt5()
-    df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
+    market_open = sync_market_status(state)
 
+    # Still watch an open signal for TP/SL if we have candles, even near the close.
     sig = state.get("active")
     if sig:
-        for event in check_hits(sig, get_candles(1, 300)):
-            price = sig["sl"] if event == "SL" else sig["tp1" if event == "TP1" else "tp2"]
-            send(EVENT_TEXT[event].format(side=sig["side"], sym=SYMBOL, price=fmt(price)))
+        try:
+            for event in check_hits(sig, get_candles(1, 300)):
+                price = sig["sl"] if event == "SL" else sig["tp1" if event == "TP1" else "tp2"]
+                send(EVENT_TEXT[event].format(side=sig["side"], sym=SYMBOL, price=fmt(price)))
+        except Exception as exc:
+            log.warning("Could not check TP/SL while market status=%s: %s", market_open, exc)
         age_h = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 3600
         if sig["status"] != "closed" and age_h > EXPIRE_HOURS:
             send(f"Signal expired after {EXPIRE_HOURS}h ({sig['side']} {SYMBOL}). No SL or TP hit.")
@@ -344,6 +422,10 @@ def step(state):
         save_state(state)
         return
 
+    if not market_open:
+        return
+
+    df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
     closed_time = str(pd.Timestamp(df["time"].iloc[-2]))
     if closed_time == state.get("last_candle"):
         return
