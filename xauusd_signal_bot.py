@@ -84,6 +84,16 @@ MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
 CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
 MIN_AGREE = float(os.getenv("MIN_AGREE", "0.65"))
 MIN_RR = float(os.getenv("MIN_RR", "1.0"))
+# GUARANTEED = first N forecast candles all push the same way (not "8/8 by the end").
+# After ~4 M5 candles the move often stalls, so we grade on that early streak.
+GUARANTEED_STREAK = int(os.getenv("GUARANTEED_STREAK", "4"))
+# BTC: Kronos is noisier here than ETH. No RISKY, stricter agree, early streak required.
+BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "0").strip() not in ("0", "false", "False", "no")
+BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
+BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))
+BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.015"))  # 1.5% — a bit wider than ETH
+BTC_MIN_MOVE_POINTS = int(os.getenv("BTC_MIN_MOVE_POINTS", "800"))
+BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.2"))
 # Never spam Telegram with "no entry yet" skips. Only entries + TP/SL updates.
 NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
@@ -128,6 +138,10 @@ _candle_cache = {}
 def is_crypto(symbol=None):
     sym = (symbol or SYMBOL).upper()
     return "BTC" in sym or "ETH" in sym
+
+
+def is_btc(symbol=None):
+    return "BTC" in (symbol or SYMBOL).upper()
 
 
 def yahoo_ticker(symbol=None):
@@ -556,48 +570,83 @@ def candle_confirms(side, last_candle):
 
 def sl_points_for(entry):
     """Wider stops on crypto — 500 pts (~$5) was getting wicked out on ETH."""
+    if is_btc():
+        pct_pts = (abs(float(entry)) * BTC_SL_PCT) / POINT
+        return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
     if is_crypto():
         pct_pts = (abs(float(entry)) * CRYPTO_SL_PCT) / POINT
         return int(max(CRYPTO_SL_POINTS_FLOOR, pct_pts, SL_POINTS))
     return SL_POINTS
 
 
-def grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts):
+def early_streak(closes, last_close, side):
+    """
+    Count how many forecast closes in a row, starting from candle 1, keep pushing
+    the same way (each further in the trade direction than the previous close).
+    """
+    prev = float(last_close)
+    streak = 0
+    for value in closes.astype(float):
+        price = float(value)
+        ok = price > prev if side == "BUY" else price < prev
+        if not ok:
+            break
+        streak += 1
+        prev = price
+    return streak
+
+
+def grade_entry(
+    agree,
+    move,
+    need_move,
+    adverse_pts,
+    max_adverse,
+    rr,
+    confirmed,
+    sl_pts,
+    streak,
+    early_move,
+    allow_risky=True,
+    min_agree=0.55,
+    min_rr=0.8,
+):
     """
     Label confidence only — not a promise the trade will win.
-      GUARANTEED = strongest Kronos alignment vs the real stop size
-      SAFE       = solid setup
-      RISKY      = weak / borderline, still directional
+      GUARANTEED = first GUARANTEED_STREAK forecast candles push the same way
+      SAFE       = solid setup on the full horizon
+      RISKY      = weak / borderline (off for BTC by default)
     """
-    if not confirmed or move <= 0 or rr < 0.8:
+    if not confirmed or move <= 0 or rr < min_rr or agree < min_agree:
         return None
 
     adverse_ok_guaranteed = adverse_pts <= max(sl_pts * 0.35, need_move * 0.25)
     adverse_ok_safe = adverse_pts <= max(sl_pts * 0.7, need_move * 0.5)
     adverse_ok_risky = adverse_pts <= max_adverse * 1.15
 
-    # GUARANTEED must clear well beyond the actual stop, not a tiny 500-pt toy stop.
+    # GUARANTEED: early streak, not "still agreeing by candle 8".
     if (
-        agree >= 0.92
-        and move >= max(need_move * 1.5, sl_pts * 1.5)
+        streak >= GUARANTEED_STREAK
+        and early_move >= max(need_move, sl_pts * 0.9)
         and adverse_ok_guaranteed
-        and rr >= 2.0
+        and rr >= 1.5
         and confirmed
     ):
         return "GUARANTEED"
     if (
-        agree >= 0.75
+        agree >= max(0.75, min_agree)
         and move >= max(need_move, sl_pts * 0.8)
         and adverse_ok_safe
-        and rr >= 1.2
+        and rr >= max(1.2, min_rr)
         and confirmed
     ):
         return "SAFE"
     if (
-        agree >= 0.55
+        allow_risky
+        and agree >= max(0.55, min_agree)
         and move >= need_move * 0.6
         and adverse_ok_risky
-        and rr >= 0.8
+        and rr >= min_rr
     ):
         return "RISKY"
     return None
@@ -607,7 +656,7 @@ GRADE_META = {
     "GUARANTEED": {
         "title": "GUARANTEED ENTRY",
         "mark": "🟢🟢",
-        "note": "Highest confidence from Kronos (still not a promise — markets can reverse).",
+        "note": f"First {GUARANTEED_STREAK} forecast candles push the same way (still not a promise).",
     },
     "SAFE": {
         "title": "SAFE ENTRY",
@@ -655,29 +704,102 @@ def analyze(last_close, pred, last_candle):
     else:
         return None
 
+    streak = early_streak(closes, last_close, side)
+    # Early move = how far the first GUARANTEED_STREAK candles get (or fewer if short).
+    early_n = min(GUARANTEED_STREAK, len(closes))
+    early_end = float(closes.iloc[early_n - 1])
+    early_move = abs(early_end - last_close) / POINT
+
     agree = with_it / len(closes)
     move = abs(end_pts)
     sl_pts = sl_points_for(last_close)
-    tp2_pts = max(target_pts, move, MIN_TP2_POINTS, sl_pts)
+
+    # BTC: size TPs from the early streak window — the full 8-candle end often overshoots
+    # and never gets hit before a reverse. ETH/gold keep the full-horizon targets.
+    if is_btc():
+        tp_source = max(early_move, target_pts * 0.55)
+        need_move = BTC_MIN_MOVE_POINTS
+        allow_risky = BTC_ALLOW_RISKY
+        min_agree = BTC_MIN_AGREE
+        min_rr = BTC_MIN_RR
+        if streak < BTC_MIN_STREAK:
+            # Hard gate: BTC needs an early push, not just a wild candle-8 endpoint.
+            confirmed = candle_confirms(side, last_candle)
+            reason = (
+                f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
+                f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
+                f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
+                f"SL {sl_pts} pts | SKIP: BTC needs {BTC_MIN_STREAK}+ early candles same way"
+            )
+            return {
+                "side": side,
+                "end_pts": float(end_pts),
+                "with_it": with_it,
+                "agree": float(agree),
+                "move": float(move),
+                "adverse_pts": float(adverse_pts),
+                "sl_points": float(sl_pts),
+                "tp1_points": float(max(MIN_TP1_POINTS, sl_pts * 0.5)),
+                "tp2_points": float(max(MIN_TP2_POINTS, sl_pts)),
+                "rr": 0.0,
+                "candle_ok": bool(confirmed),
+                "grade": None,
+                "grade_if_candle": None,
+                "skip_reason": f"BTC streak {streak} < {BTC_MIN_STREAK}",
+                "reason": reason,
+                "streak": streak,
+            }
+    else:
+        tp_source = max(target_pts, move)
+        need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
+        allow_risky = True
+        min_agree = 0.55
+        min_rr = 0.8
+
+    tp2_pts = max(tp_source, MIN_TP2_POINTS, sl_pts)
+    # GUARANTEED targets sit on the early window so we take profit before the stall.
+    if streak >= GUARANTEED_STREAK and early_move > 0:
+        guaranteed_tp2 = max(early_move, MIN_TP2_POINTS, sl_pts * 0.9)
+        # Prefer the tighter early target when it still clears a decent RR.
+        if guaranteed_tp2 / sl_pts >= 1.2:
+            tp2_pts = guaranteed_tp2
     tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS, sl_pts * 0.5)
     if tp1_pts > tp2_pts:
         tp1_pts = tp2_pts
     rr = tp2_pts / sl_pts if sl_pts else 0
 
     max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
-    need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
     confirmed = candle_confirms(side, last_candle)
-    grade = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed, sl_pts)
-    grade_if_candle = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, True, sl_pts)
+    grade_kwargs = dict(
+        agree=agree,
+        move=move,
+        need_move=need_move,
+        adverse_pts=adverse_pts,
+        max_adverse=max_adverse,
+        rr=rr,
+        sl_pts=sl_pts,
+        streak=streak,
+        early_move=early_move,
+        allow_risky=allow_risky,
+        min_agree=min_agree,
+        min_rr=min_rr,
+    )
+    grade = grade_entry(confirmed=confirmed, **grade_kwargs)
+    grade_if_candle = grade_entry(confirmed=True, **grade_kwargs)
 
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-        f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it "
-        f"({agree:.0%}), adverse {adverse_pts:.0f}, SL {sl_pts} pts, RR {rr:.2f}, "
-        f"candle {'OK' if confirmed else 'NO'}"
+        f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
+        f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
+        f"SL {sl_pts} pts, RR {rr:.2f}, candle {'OK' if confirmed else 'NO'}"
     )
     if grade is None:
-        skip_reason = "last candle did not confirm" if not confirmed else "not strong enough"
+        if not confirmed:
+            skip_reason = "last candle did not confirm"
+        elif is_btc() and not allow_risky:
+            skip_reason = "not SAFE/GUARANTEED (BTC skips RISKY)"
+        else:
+            skip_reason = "not strong enough"
         reason += f" | SKIP: {skip_reason}"
     else:
         skip_reason = None
@@ -698,6 +820,7 @@ def analyze(last_close, pred, last_candle):
         "grade_if_candle": grade_if_candle,
         "skip_reason": skip_reason,
         "reason": reason,
+        "streak": streak,
     }
 
 
