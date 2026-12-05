@@ -624,10 +624,13 @@ def grade_entry(
     adverse_ok_safe = adverse_pts <= max(sl_pts * 0.7, need_move * 0.5)
     adverse_ok_risky = adverse_pts <= max_adverse * 1.15
 
+    # Strength can come from the early push or the full-horizon end.
+    strength = max(move, early_move)
+
     # GUARANTEED: early streak, not "still agreeing by candle 8".
     if (
         streak >= GUARANTEED_STREAK
-        and early_move >= max(need_move, sl_pts * 0.9)
+        and early_move >= max(need_move, sl_pts * 0.6)
         and adverse_ok_guaranteed
         and rr >= 1.5
         and confirmed
@@ -635,7 +638,8 @@ def grade_entry(
         return "GUARANTEED"
     if (
         agree >= max(0.75, min_agree)
-        and move >= max(need_move, sl_pts * 0.8)
+        # vs huge crypto stops, RR already enforces distance — don't demand ~0.8×SL move.
+        and strength >= max(need_move, sl_pts * 0.45)
         and adverse_ok_safe
         and rr >= max(1.2, min_rr)
         and confirmed
@@ -644,7 +648,7 @@ def grade_entry(
     if (
         allow_risky
         and agree >= max(0.55, min_agree)
-        and move >= need_move * 0.6
+        and strength >= need_move * 0.6
         and adverse_ok_risky
         and rr >= min_rr
     ):
