@@ -98,14 +98,20 @@ PREDICTOR = None
 _mt5_warned = False
 _bound_symbol = None
 _tg_offset = None
+# Last good Yahoo/MT5 candle frame per symbol — used if a download flakes.
+_candle_cache = {}
+
+
+def is_crypto(symbol=None):
+    sym = (symbol or SYMBOL).upper()
+    return "BTC" in sym or "ETH" in sym
 
 
 def yahoo_ticker(symbol=None):
     sym = (symbol or SYMBOL).upper()
     for key, ticker in YAHOO_MAP.items():
-        if sym.startswith(key) or key.startswith(sym[:6]):
+        if key in sym:
             return ticker
-    # BTCUSDm / ETHUSDm style names
     if "BTC" in sym:
         return "BTC-USD"
     if "ETH" in sym:
@@ -113,6 +119,13 @@ def yahoo_ticker(symbol=None):
     if "XAU" in sym or "GOLD" in sym:
         return "GC=F"
     return "BTC-USD"
+
+
+def default_point_for(symbol):
+    """Sane point size when MetaTrader is offline (Yahoo has no point)."""
+    if is_crypto(symbol):
+        return 0.01
+    return 0.01
 
 
 def choice_menu():
@@ -155,10 +168,71 @@ def ensure_mt5(force_symbol=False):
     return True
 
 
+def _normalize_ohlcv(raw):
+    raw = raw.copy()
+    raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
+    raw = raw.rename(columns=str.lower).reset_index()
+    raw = raw.rename(columns={raw.columns[0]: "time"})
+    raw["time"] = pd.to_datetime(raw["time"], utc=True)
+    if "volume" not in raw.columns:
+        raw["volume"] = 0.0
+    cols = ["time", "open", "high", "low", "close", "volume"]
+    return raw[cols].dropna().reset_index(drop=True)
+
+
+def _yahoo_download(ticker, tf_min, retries=3):
+    """Yahoo flakes a lot. Retry, and for crypto fall back across intervals/periods."""
+    import yfinance as yf
+
+    attempts = []
+    if tf_min <= 1:
+        attempts.extend([
+            (f"{tf_min}m", "1d"),
+            (f"{tf_min}m", "5d"),
+            ("5m", "5d"),
+            ("5m", "7d"),
+        ])
+    elif tf_min <= 5:
+        attempts.extend([
+            (f"{tf_min}m", "5d"),
+            (f"{tf_min}m", "7d"),
+            (f"{tf_min}m", "60d"),
+            ("15m", "60d"),
+        ])
+    else:
+        attempts.extend([(f"{tf_min}m", "60d"), (f"{tf_min}m", "730d")])
+
+    last_err = None
+    for interval, period in attempts:
+        for attempt in range(retries):
+            try:
+                raw = yf.download(
+                    ticker,
+                    interval=interval,
+                    period=period,
+                    progress=False,
+                    auto_adjust=True,
+                    threads=False,
+                )
+                if raw is not None and not raw.empty:
+                    if interval != f"{tf_min}m":
+                        log.warning(
+                            "Yahoo %s: using %s/%s fallback (wanted %sm)",
+                            ticker, interval, period, tf_min,
+                        )
+                    return _normalize_ohlcv(raw)
+                last_err = f"empty ({interval}/{period})"
+            except Exception as exc:
+                last_err = str(exc)
+            time.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"Yahoo failed for {ticker} after retries: {last_err}")
+
+
 def get_candles(tf_min, n=200, symbol=None):
     """Candles with time (UTC), open, high, low, close, volume."""
     sym = symbol or SYMBOL
-    if HAVE_MT5 and (symbol is None or symbol == SYMBOL):
+    cache_key = f"{sym}:{tf_min}"
+    if HAVE_MT5:
         tf = {1: mt5.TIMEFRAME_M1, 5: mt5.TIMEFRAME_M5, 15: mt5.TIMEFRAME_M15}[tf_min]
         if not mt5.symbol_select(sym, True):
             raise RuntimeError(f"Cannot select {sym} in MT5")
@@ -168,27 +242,12 @@ def get_candles(tf_min, n=200, symbol=None):
         df = pd.DataFrame(rates)
         df["time"] = pd.to_datetime(df["time"], unit="s", utc=True)
         df["volume"] = df["tick_volume"] if "tick_volume" in df.columns else 0.0
+        df = df[["time", "open", "high", "low", "close", "volume"]].dropna().tail(n).reset_index(drop=True)
     else:
-        import yfinance as yf
         ticker = yahoo_ticker(sym)
-        raw = yf.download(
-            ticker,
-            interval=f"{tf_min}m",
-            period="60d" if tf_min >= 15 else "7d",
-            progress=False,
-            auto_adjust=True,
-        )
-        if raw.empty:
-            raise RuntimeError(f"Yahoo returned no candles for {ticker}")
-        raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
-        raw = raw.rename(columns=str.lower).reset_index()
-        raw = raw.rename(columns={raw.columns[0]: "time"})
-        df = raw
-        df["time"] = pd.to_datetime(df["time"], utc=True)
-        if "volume" not in df.columns:
-            df["volume"] = 0.0
-    cols = ["time", "open", "high", "low", "close", "volume"]
-    return df[cols].dropna().tail(n).reset_index(drop=True)
+        df = _yahoo_download(ticker, tf_min).tail(n).reset_index(drop=True)
+    _candle_cache[cache_key] = df
+    return df
 
 
 def latest_price():
@@ -202,38 +261,70 @@ def latest_price():
     return price, price
 
 
-def market_status_for(symbol):
-    """Return (is_open, detail) for one symbol."""
+def _candle_age_seconds(candles):
     now = pd.Timestamp.now(tz="UTC")
-    if HAVE_MT5:
-        if not mt5.symbol_select(symbol, True):
-            return False, f"{symbol} not in Market Watch"
-        info = mt5.symbol_info(symbol)
-        if info is None:
-            return False, f"{symbol} not found in MetaTrader"
-        if getattr(info, "trade_mode", None) == 0:
-            return False, f"{symbol} trading disabled"
-        tick = mt5.symbol_info_tick(symbol)
-        if tick is None or not tick.time:
-            return False, f"No live tick for {symbol}"
-        age = (now - pd.Timestamp(tick.time, unit="s", tz="UTC")).total_seconds()
-        if age > STALE_TICK_SECONDS:
-            return False, f"{symbol} closed — last tick {int(age // 60)} min ago"
-        return True, f"{symbol} open — last tick {int(age)}s ago (bid {tick.bid})"
-
-    try:
-        candles = get_candles(1, 5, symbol=symbol)
-    except RuntimeError as exc:
-        return False, f"{symbol} closed — {exc}"
     last = pd.Timestamp(candles["time"].iloc[-1])
     if last.tzinfo is None:
         last = last.tz_localize("UTC")
-    age = (now - last).total_seconds()
-    # Crypto Yahoo can be continuous; gold/futures stale > 20 min means closed.
-    limit = 45 * 60 if yahoo_ticker(symbol) in ("BTC-USD", "ETH-USD") else 20 * 60
-    if age > limit:
-        return False, f"{symbol} closed — last Yahoo candle {int(age // 60)} min ago"
-    return True, f"{symbol} looks open on Yahoo (last candle {int(age)}s ago)"
+    return (now - last).total_seconds()
+
+
+def market_status_for(symbol):
+    """
+    Return (state, detail) where state is "open", "closed", or "unknown".
+    "unknown" = feed glitch. Never treat that as a real market close.
+    """
+    now = pd.Timestamp.now(tz="UTC")
+    if HAVE_MT5:
+        if not mt5.symbol_select(symbol, True):
+            return "unknown", f"{symbol} not in Market Watch yet"
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            return "unknown", f"{symbol} not found in MetaTrader"
+        if getattr(info, "trade_mode", None) == 0:
+            return "closed", f"{symbol} trading disabled"
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None or not tick.time:
+            return "unknown", f"No live tick for {symbol} (retrying)"
+        age = (now - pd.Timestamp(tick.time, unit="s", tz="UTC")).total_seconds()
+        stale = STALE_TICK_SECONDS * (3 if is_crypto(symbol) else 1)
+        if age > stale:
+            return "closed", f"{symbol} closed — last tick {int(age // 60)} min ago"
+        return "open", f"{symbol} open — last tick {int(age)}s ago (bid {tick.bid})"
+
+    candles = None
+    err = None
+    for tf in (1, 5):
+        try:
+            candles = get_candles(tf, 10, symbol=symbol)
+            break
+        except RuntimeError as exc:
+            err = exc
+            cached = _candle_cache.get(f"{symbol}:{tf}")
+            if cached is not None and len(cached):
+                candles = cached
+                log.warning("%s Yahoo glitch (%s) — using cached %sm candles", symbol, exc, tf)
+                break
+
+    if candles is None or candles.empty:
+        if is_crypto(symbol):
+            return "unknown", (
+                f"{symbol} feed glitch — Yahoo failed ({err}). "
+                "Crypto is usually open 24/7; not marking closed."
+            )
+        return "closed", f"{symbol} closed — {err}"
+
+    age = _candle_age_seconds(candles)
+    if is_crypto(symbol):
+        if age > 6 * 3600:
+            return "closed", f"{symbol} looks dead — last Yahoo candle {int(age // 60)} min ago"
+        if age > 90 * 60:
+            return "unknown", f"{symbol} Yahoo lag {int(age // 60)} min — not marking closed"
+        return "open", f"{symbol} open on Yahoo (last candle {int(age)}s ago)"
+
+    if age > 20 * 60:
+        return "closed", f"{symbol} closed — last Yahoo candle {int(age // 60)} min ago"
+    return "open", f"{symbol} looks open on Yahoo (last candle {int(age)}s ago)"
 
 
 def market_status():
@@ -251,8 +342,8 @@ def open_alternatives():
         seen.append(sym)
         if sym == SYMBOL:
             continue
-        is_open, detail = market_status_for(sym)
-        if is_open:
+        state, detail = market_status_for(sym)
+        if state == "open":
             open_list.append((key, sym, detail))
     return open_list
 
@@ -276,10 +367,22 @@ def closed_message(detail):
 
 
 def sync_market_status(state):
-    """Telegram once when the market closes or reopens. Returns True if open."""
-    open_now, detail = market_status()
+    """
+    Telegram once when the market truly closes or reopens.
+    Returns True when signals should run.
+    Feed glitches ("unknown") keep the previous open/closed state.
+    """
+    status, detail = market_status()
     was_open = state.get("market_open")
-    log.info("market %s: %s | %s", SYMBOL, "OPEN" if open_now else "CLOSED", detail)
+    log.info("market %s: %s | %s", SYMBOL, status.upper(), detail)
+
+    if status == "unknown":
+        # Keep trading if we already believed it was open; otherwise wait.
+        if was_open:
+            return True
+        return False
+
+    open_now = status == "open"
 
     if was_open is None:
         if open_now:
@@ -307,15 +410,15 @@ def sync_market_status(state):
 
 def switch_symbol(state, alias):
     """Change the active symbol from a Telegram command. Clears any open signal."""
-    global SYMBOL
+    global SYMBOL, POINT, DIGITS
     key = alias.strip().lower().lstrip("/")
     if key not in SYMBOL_PRESETS:
         send(f"Unknown symbol. Use /gold, /btc, or /eth.\n\n{choice_menu()}")
         return
     new_sym = SYMBOL_PRESETS[key].upper()
     if new_sym == SYMBOL:
-        open_now, detail = market_status()
-        send(f"Already on {SYMBOL}\n{detail}")
+        status, detail = market_status()
+        send(f"Already on {SYMBOL}\n{status.upper()} — {detail}")
         return
 
     old = SYMBOL
@@ -327,15 +430,23 @@ def switch_symbol(state, alias):
     save_state(state)
 
     ok = ensure_mt5(force_symbol=True)
+    if not ok:
+        POINT = default_point_for(SYMBOL)
+        DIGITS = 2
     source = f"MT5 ({SYMBOL})" if ok else f"Yahoo {yahoo_ticker()} (not Exness prices)"
-    open_now, detail = market_status()
+    status, detail = market_status()
+    if status == "open":
+        hint = "Ready."
+    elif status == "unknown":
+        hint = "Feed is flaky — retrying, not marking closed."
+    else:
+        hint = "This market is closed — pick another with /btc /eth /gold."
     send(
         f"Switched {old} → {SYMBOL}\n"
         f"Data: {source}\n"
         f"1 point = {POINT} (SL {SL_POINTS} pts ≈ ${SL_POINTS * POINT:.2f} on price)\n"
-        f"{detail}\n\n"
-        f"Auto entries continue on {SYMBOL}. "
-        f"{'Ready.' if open_now else 'This market is closed — pick another with /btc /eth /gold.'}"
+        f"{status.upper()} — {detail}\n\n"
+        f"Auto entries continue on {SYMBOL}. {hint}"
     )
 
 
@@ -406,13 +517,22 @@ def judge(last_close, pred, last_candle):
     if end_pts > 0:
         side = "BUY"
         with_it = int((closes > last_close).sum())
-        adverse_pts = (last_close - float(lows.min())) / POINT
-        target_pts = (float(highs.max()) - last_close) / POINT
+        # Crypto Kronos highs/lows are noisy — judge adverse on closes, not wicks.
+        if is_crypto():
+            adverse_pts = max(0.0, (last_close - float(closes.min())) / POINT)
+            target_pts = max(0.0, (float(closes.max()) - last_close) / POINT)
+        else:
+            adverse_pts = (last_close - float(lows.min())) / POINT
+            target_pts = (float(highs.max()) - last_close) / POINT
     elif end_pts < 0:
         side = "SELL"
         with_it = int((closes < last_close).sum())
-        adverse_pts = (float(highs.max()) - last_close) / POINT
-        target_pts = (last_close - float(lows.min())) / POINT
+        if is_crypto():
+            adverse_pts = max(0.0, (float(closes.max()) - last_close) / POINT)
+            target_pts = max(0.0, (last_close - float(closes.min())) / POINT)
+        else:
+            adverse_pts = (float(highs.max()) - last_close) / POINT
+            target_pts = (last_close - float(lows.min())) / POINT
     else:
         return None, "Kronos forecast is flat", None
 
@@ -424,16 +544,20 @@ def judge(last_close, pred, last_candle):
         tp1_pts = tp2_pts
     rr = tp2_pts / SL_POINTS if SL_POINTS else 0
 
+    # Gold: adverse must stay smaller than the predicted move.
+    # Crypto: allow a pullback up to the stop distance (forecast wicks are wild).
+    max_adverse = SL_POINTS if is_crypto() else move
+
     reason = (
         f"M{SIGNAL_TF_MIN} perfect setup | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
         f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it, "
-        f"adverse {adverse_pts:.0f} pts, RR {rr:.2f}"
+        f"adverse {adverse_pts:.0f} pts (max {max_adverse:.0f}), RR {rr:.2f}"
     )
     levels = {"tp1_points": tp1_pts, "tp2_points": tp2_pts, "sl_points": SL_POINTS}
 
     if not candle_confirms(side, last_candle):
         return None, reason + " | skipped: last candle did not confirm", None
-    if move < MIN_MOVE_POINTS or agree < MIN_AGREE or adverse_pts >= move or rr < MIN_RR:
+    if move < MIN_MOVE_POINTS or agree < MIN_AGREE or adverse_pts > max_adverse or rr < MIN_RR:
         return None, reason + " | skipped: not clean enough", None
     return side, reason, levels
 
@@ -548,14 +672,14 @@ def poll_telegram_commands(state):
         if cmd in ("/gold", "/xau", "/xauusd", "/btc", "/btcusd", "/eth", "/ethusd"):
             switch_symbol(state, cmd)
         elif cmd in ("/status", "/now"):
-            open_now, detail = market_status()
+            status, detail = market_status()
             alts = open_alternatives()
             extra = ""
             if alts:
                 extra = "\nAlso open: " + ", ".join(f"/{k} ({s})" for k, s, _ in alts)
             send(
                 f"Watching {SYMBOL}\n"
-                f"{'OPEN' if open_now else 'CLOSED'} — {detail}\n"
+                f"{status.upper()} — {detail}\n"
                 f"Active signal: {state['active']['side'] if state.get('active') else 'none'}"
                 f"{extra}\n\n{choice_menu()}"
             )
@@ -646,7 +770,7 @@ def main():
         SYMBOL = str(state["symbol"]).upper()
     ensure_mt5(force_symbol=True)
     source = f"MT5 ({SYMBOL})" if HAVE_MT5 else f"Yahoo {yahoo_ticker()} (not Exness prices)"
-    open_now, detail = market_status()
+    status, detail = market_status()
     send(
         f"Signal bot started — auto entries ON\n"
         f"Watching: {SYMBOL}\n"
@@ -654,7 +778,7 @@ def main():
         f"Chart: M{SIGNAL_TF_MIN}\n"
         f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
         f"SL {SL_POINTS} pts (≈ ${SL_POINTS * POINT:.2f}). TP1/TP2 from forecast.\n"
-        f"{detail}\n\n"
+        f"{status.upper()} — {detail}\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start
