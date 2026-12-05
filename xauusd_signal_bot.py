@@ -46,19 +46,26 @@ SYMBOL = os.getenv("SYMBOL", "XAUUSD")  # Exness name in Market Watch, often XAU
 POINT = float(os.getenv("POINT_SIZE", "0.01"))
 DIGITS = int(os.getenv("PRICE_DIGITS", "2"))
 
-SL_POINTS = 500
-TP1_POINTS = 500
-TP2_POINTS = 1000
+SL_POINTS = int(os.getenv("SL_POINTS", "500"))  # fixed risk distance
+# TP is dynamic from Kronos. These are floors so a tiny forecast still has usable targets.
+MIN_TP1_POINTS = int(os.getenv("MIN_TP1_POINTS", "500"))
+MIN_TP2_POINTS = int(os.getenv("MIN_TP2_POINTS", "1000"))
 
-SIGNAL_TF_MIN = 15
-LOOKBACK = 400          # closed 15-minute candles fed to Kronos
-PRED_LEN = 8            # forecast horizon: 8 x 15 min = 2 hours
-SAMPLE_COUNT = 5        # Kronos averages this many forecast paths
-MIN_MOVE_POINTS = 100   # forecast must lean at least this far ($1 when point=0.01)
-MIN_AGREE = 0.60        # share of forecast candles that must agree with the direction
+# M5 by default. Set SIGNAL_TF_MIN=1 for M1 (noisier, more CPU).
+SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
+if SIGNAL_TF_MIN not in (1, 5):
+    raise SystemExit("SIGNAL_TF_MIN must be 1 or 5")
+LOOKBACK = int(os.getenv("LOOKBACK", "400"))
+# Horizon ~1 hour on M5 (12 bars) or ~30 minutes on M1 (30 bars).
+PRED_LEN = int(os.getenv("PRED_LEN", "12" if SIGNAL_TF_MIN == 5 else "30"))
+SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
+# "Perfect" entry bar: forecast must clear this move and agreement.
+MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
+MIN_AGREE = float(os.getenv("MIN_AGREE", "0.75"))
+MIN_RR = float(os.getenv("MIN_RR", "1.0"))  # predicted TP2 distance / SL distance
 
-POLL_SECONDS = 30
-EXPIRE_HOURS = 12
+POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
+EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
 # If the last Exness tick is older than this, treat gold as closed (weekends / daily break).
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
@@ -250,7 +257,10 @@ def load_kronos():
 
 
 def forecast(df):
-    """Forecast the next PRED_LEN closed-candle steps. Returns (last_close, pred_df, candle_time)."""
+    """Forecast the next PRED_LEN closed-candle steps.
+
+    Returns (last_close, pred_df, candle_time, last_closed_row).
+    """
     closed = df.iloc[:-1].tail(LOOKBACK).reset_index(drop=True)
     if len(closed) < LOOKBACK:
         raise RuntimeError(f"Need {LOOKBACK} closed candles, have {len(closed)}")
@@ -270,48 +280,76 @@ def forecast(df):
         sample_count=SAMPLE_COUNT,
         verbose=False,
     )
-    return float(closed["close"].iloc[-1]), pred, last_time
+    return float(closed["close"].iloc[-1]), pred, last_time, closed.iloc[-1]
 
 
-def judge(last_close, pred):
+def candle_confirms(side, last_candle):
+    """Last closed M1/M5 bar must already lean the same way as the forecast."""
+    o, c = float(last_candle["open"]), float(last_candle["close"])
+    if side == "BUY":
+        return c > o
+    return c < o
+
+
+def judge(last_close, pred, last_candle):
     """
-    Accept a BUY or SELL only when three things are true:
-      1. The last forecast close is at least MIN_MOVE_POINTS away from the last price.
-      2. At least MIN_AGREE of the forecast candles close on that same side.
-      3. The forecast's own worst push against the trade is smaller than the move it predicts.
-    Anything else is a skip. Levels are not taken from the forecast.
+    Auto-send only a "perfect" entry:
+      1. Forecast ends at least MIN_MOVE_POINTS away.
+      2. At least MIN_AGREE of forecast candles close on that side.
+      3. Forecast adverse move is smaller than the predicted move.
+      4. Last closed M1/M5 candle confirms the same direction.
+      5. Dynamic TP2 / SL reward-to-risk is at least MIN_RR.
     """
     closes = pred["close"].astype(float)
+    highs = pred["high"].astype(float)
+    lows = pred["low"].astype(float)
     end_pts = (float(closes.iloc[-1]) - last_close) / POINT
+
     if end_pts > 0:
         side = "BUY"
         with_it = int((closes > last_close).sum())
-        adverse_pts = (last_close - float(pred["low"].astype(float).min())) / POINT
+        adverse_pts = (last_close - float(lows.min())) / POINT
+        target_pts = (float(highs.max()) - last_close) / POINT
     elif end_pts < 0:
         side = "SELL"
         with_it = int((closes < last_close).sum())
-        adverse_pts = (float(pred["high"].astype(float).max()) - last_close) / POINT
+        adverse_pts = (float(highs.max()) - last_close) / POINT
+        target_pts = (last_close - float(lows.min())) / POINT
     else:
-        return None, "Kronos forecast is flat"
+        return None, "Kronos forecast is flat", None
 
     agree = with_it / len(closes)
     move = abs(end_pts)
+    # Prefer the forecast extreme in the trade direction; never below the floor.
+    tp2_pts = max(target_pts, move, MIN_TP2_POINTS)
+    tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS)
+    if tp1_pts > tp2_pts:
+        tp1_pts = tp2_pts
+    rr = tp2_pts / SL_POINTS if SL_POINTS else 0
+
     reason = (
-        f"Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: {end_pts:+.0f} pts, "
-        f"{with_it}/{len(closes)} candles with it, worst against the trade {adverse_pts:.0f} pts"
+        f"M{SIGNAL_TF_MIN} perfect setup | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
+        f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it, "
+        f"adverse {adverse_pts:.0f} pts, RR {rr:.2f}"
     )
-    passed = move >= MIN_MOVE_POINTS and agree >= MIN_AGREE and adverse_pts < move
-    if not passed:
-        return None, reason
-    return side, reason
+    levels = {"tp1_points": tp1_pts, "tp2_points": tp2_pts, "sl_points": SL_POINTS}
+
+    if not candle_confirms(side, last_candle):
+        return None, reason + " | skipped: last candle did not confirm", None
+    if move < MIN_MOVE_POINTS or agree < MIN_AGREE or adverse_pts >= move or rr < MIN_RR:
+        return None, reason + " | skipped: not clean enough", None
+    return side, reason, levels
 
 
-def make_levels(side, entry):
+def make_levels(side, entry, level_pts):
     direction = 1 if side == "BUY" else -1
     return {
-        "sl": entry - direction * SL_POINTS * POINT,
-        "tp1": entry + direction * TP1_POINTS * POINT,
-        "tp2": entry + direction * TP2_POINTS * POINT,
+        "sl": entry - direction * level_pts["sl_points"] * POINT,
+        "tp1": entry + direction * level_pts["tp1_points"] * POINT,
+        "tp2": entry + direction * level_pts["tp2_points"] * POINT,
+        "sl_points": level_pts["sl_points"],
+        "tp1_points": level_pts["tp1_points"],
+        "tp2_points": level_pts["tp2_points"],
     }
 
 
@@ -366,15 +404,14 @@ def fmt(price):
 
 
 def signal_message(sig):
-    icon = "BUY" if sig["side"] == "BUY" else "SELL"
     mark = "🟢" if sig["side"] == "BUY" else "🔴"
     return (
-        f"{mark} {icon} {SYMBOL}\n"
+        f"{mark} {sig['side']} {SYMBOL}  (auto entry · M{SIGNAL_TF_MIN})\n"
         f"{sig['reason']}\n"
         f"Entry: {fmt(sig['entry'])}\n"
-        f"SL:  {fmt(sig['sl'])}  ({SL_POINTS} pts)\n"
-        f"TP1: {fmt(sig['tp1'])}  ({TP1_POINTS} pts)\n"
-        f"TP2: {fmt(sig['tp2'])}  ({TP2_POINTS} pts)"
+        f"SL:  {fmt(sig['sl'])}  ({sig['sl_points']:.0f} pts)\n"
+        f"TP1: {fmt(sig['tp1'])}  ({sig['tp1_points']:.0f} pts · from forecast)\n"
+        f"TP2: {fmt(sig['tp2'])}  ({sig['tp2_points']:.0f} pts · from forecast)"
     )
 
 
@@ -430,17 +467,17 @@ def step(state):
     if closed_time == state.get("last_candle"):
         return
 
-    last_close, pred, candle_time = forecast(df)
+    last_close, pred, candle_time, last_candle = forecast(df)
     state["last_candle"] = str(candle_time)
-    side, reason = judge(last_close, pred)
+    side, reason, level_pts = judge(last_close, pred, last_candle)
     log.info("judge %s | %s", side or "SKIP", reason)
-    if side:
+    if side and level_pts:
         bid, ask = latest_price()
         entry = ask if side == "BUY" else bid
         sig = {
             "side": side,
             "entry": entry,
-            **make_levels(side, entry),
+            **make_levels(side, entry, level_pts),
             "time": pd.Timestamp.now(tz="UTC").isoformat(),
             "status": "open",
             "tp1_hit": False,
@@ -458,14 +495,16 @@ def main():
     ensure_mt5()
     source = f"MT5 ({SYMBOL})" if HAVE_MT5 else "Yahoo GC=F (not Exness prices)"
     send(
-        f"XAU/USD bot started\n"
+        f"XAU/USD bot started — auto entries ON\n"
         f"Data: {source}\n"
-        f"Brain: Kronos-{KRONOS_SIZE}, {SAMPLE_COUNT} forecast paths averaged\n"
-        f"Judge: next {PRED_LEN * SIGNAL_TF_MIN} min must move at least {MIN_MOVE_POINTS} pts, "
-        f"{int(MIN_AGREE * 100)}% of those candles must agree, "
-        f"and the forecast dip against the trade must be smaller than the predicted move.\n"
-        f"Levels stay fixed. 1 point = {POINT}, so SL {SL_POINTS} pts = ${SL_POINTS * POINT:.2f}, "
-        f"TP1 ${TP1_POINTS * POINT:.2f}, TP2 ${TP2_POINTS * POINT:.2f}."
+        f"Chart: M{SIGNAL_TF_MIN} (set SIGNAL_TF_MIN=1 for M1)\n"
+        f"Brain: Kronos-{KRONOS_SIZE}, {SAMPLE_COUNT} paths, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
+        f"Perfect entry only: last candle confirms, "
+        f">={int(MIN_AGREE * 100)}% forecast agreement, "
+        f"move >={MIN_MOVE_POINTS} pts, RR>={MIN_RR}\n"
+        f"SL fixed {SL_POINTS} pts (${SL_POINTS * POINT:.2f}). "
+        f"TP1/TP2 come from the forecast (floors {MIN_TP1_POINTS}/{MIN_TP2_POINTS} pts).\n"
+        f"Leave this running — Telegram gets entries without you asking."
     )
     state = load_state()
     while True:

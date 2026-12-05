@@ -2,14 +2,15 @@
 
 Telegram alerts for gold (XAUUSD) using [Kronos](https://github.com/shiyu-coder/Kronos) forecasts. The bot **does not** place trades. You enter them yourself in MetaTrader / Exness.
 
-On each new closed 15-minute candle:
+Leave `run.ps1` open. You do **not** need to ask for signals — Telegram gets them automatically when a perfect M5 (default) or M1 setup appears.
 
-1. Kronos forecasts the next 2 hours of candles.
-2. A judge keeps the forecast only when the direction is clear.
-3. Telegram gets **BUY** or **SELL** with fixed levels:
-   - SL: 500 points
-   - TP1: 500 points
-   - TP2: 1000 points
+On each new closed candle:
+
+1. Kronos forecasts the next ~1 hour (M5) or ~30 minutes (M1).
+2. A judge keeps only a clean setup: last candle confirms, strong forecast agreement, enough reward vs risk.
+3. Telegram gets **BUY** or **SELL** with:
+   - SL: fixed 500 points (configurable)
+   - TP1 / TP2: from the Kronos forecast (with floors at 500 / 1000 points)
 4. Later messages: TP1 hit, TP2 hit, or SL hit.
 
 ## Requirements
@@ -104,13 +105,17 @@ With MetaTrader, closed means trading is disabled or the last tick is older than
 
 ## How signals are judged
 
-Kronos does not say BUY/SELL. The bot accepts a forecast only when:
+Kronos does not say BUY/SELL. The bot auto-sends only when:
 
-- The last forecast close is at least **100 points** away from the last price
-- At least **60%** of forecast candles close on that side
+- The forecast ends at least **SL_POINTS** away (default 500)
+- At least **75%** of forecast candles close on that side
 - The forecast’s worst move against the trade is smaller than the predicted move
+- The last closed M5/M1 candle confirms the same direction
+- Forecast TP2 / SL reward-to-risk is at least **1.0**
 
-Levels (SL / TP1 / TP2) stay fixed. They are not taken from the forecast. The Kronos weights do not update from your wins or losses.
+SL stays fixed. TP1/TP2 come from the forecast. Kronos weights do not learn from your wins or losses.
+
+For M1 instead of M5, set `SIGNAL_TF_MIN=1` in `.env`.
 
 ## Notes
 
