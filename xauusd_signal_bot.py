@@ -77,7 +77,8 @@ SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
 if SIGNAL_TF_MIN not in (1, 5):
     raise SystemExit("SIGNAL_TF_MIN must be 1 or 5")
 LOOKBACK = int(os.getenv("LOOKBACK", "400"))
-PRED_LEN = int(os.getenv("PRED_LEN", "12" if SIGNAL_TF_MIN == 5 else "30"))
+# M5: 8 candles ≈ 40 min (was 12 / 60 min — shorter horizon = fewer over-ambitious trades).
+PRED_LEN = int(os.getenv("PRED_LEN", "8" if SIGNAL_TF_MIN == 5 else "20"))
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
 CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
