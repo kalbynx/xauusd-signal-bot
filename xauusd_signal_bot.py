@@ -513,6 +513,65 @@ def candle_confirms(side, last_candle):
     return c < o
 
 
+def grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed):
+    """
+    Label confidence only — not a promise the trade will win.
+      GUARANTEED = strongest Kronos alignment
+      SAFE       = solid setup
+      RISKY      = weak / borderline, still directional
+    """
+    if not confirmed or move <= 0 or rr < 0.8:
+        return None
+
+    adverse_ok_guaranteed = adverse_pts <= max(max_adverse * 0.35, need_move * 0.25)
+    adverse_ok_safe = adverse_pts <= max(max_adverse * 0.7, need_move * 0.5)
+    adverse_ok_risky = adverse_pts <= max_adverse * 1.15
+
+    if (
+        agree >= 0.90
+        and move >= need_move * 1.5
+        and adverse_ok_guaranteed
+        and rr >= 2.0
+        and confirmed
+    ):
+        return "GUARANTEED"
+    if (
+        agree >= 0.75
+        and move >= need_move
+        and adverse_ok_safe
+        and rr >= 1.2
+        and confirmed
+    ):
+        return "SAFE"
+    if (
+        agree >= 0.55
+        and move >= need_move * 0.6
+        and adverse_ok_risky
+        and rr >= 0.8
+    ):
+        return "RISKY"
+    return None
+
+
+GRADE_META = {
+    "GUARANTEED": {
+        "title": "GUARANTEED ENTRY",
+        "mark": "🟢🟢",
+        "note": "Highest confidence from Kronos (still not a promise — markets can reverse).",
+    },
+    "SAFE": {
+        "title": "SAFE ENTRY",
+        "mark": "🟡",
+        "note": "Solid setup. Normal risk.",
+    },
+    "RISKY": {
+        "title": "RISKY ENTRY",
+        "mark": "🔴",
+        "note": "Weak / borderline. Smaller size or skip if unsure.",
+    },
+}
+
+
 def judge(last_close, pred, last_candle):
     closes = pred["close"].astype(float)
     highs = pred["high"].astype(float)
@@ -549,24 +608,31 @@ def judge(last_close, pred, last_candle):
         tp1_pts = tp2_pts
     rr = tp2_pts / SL_POINTS if SL_POINTS else 0
 
-    # Gold: adverse must stay smaller than the predicted move.
-    # Crypto: allow a pullback up to 2x the stop (forecast closes still swing a lot).
-    max_adverse = (SL_POINTS * 2) if is_crypto() else move
+    # Gold: adverse scale vs predicted move. Crypto: vs stop distance.
+    max_adverse = (SL_POINTS * 2) if is_crypto() else max(move, SL_POINTS)
     need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
+    confirmed = candle_confirms(side, last_candle)
+    grade = grade_entry(agree, move, need_move, adverse_pts, max_adverse, rr, confirmed)
 
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
-        f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it, "
-        f"adverse {adverse_pts:.0f}/{max_adverse:.0f}, need move>={need_move}, "
-        f"agree>={MIN_AGREE:.0%}, RR {rr:.2f}"
+        f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it "
+        f"({agree:.0%}), adverse {adverse_pts:.0f}, RR {rr:.2f}, "
+        f"candle {'OK' if confirmed else 'NO'}"
     )
-    levels = {"tp1_points": tp1_pts, "tp2_points": tp2_pts, "sl_points": SL_POINTS}
+    levels = {
+        "tp1_points": tp1_pts,
+        "tp2_points": tp2_pts,
+        "sl_points": SL_POINTS,
+        "grade": grade,
+        "agree": agree,
+        "rr": rr,
+    }
 
-    if not candle_confirms(side, last_candle):
-        return None, reason + " | SKIP: last candle did not confirm", None
-    if move < need_move or agree < MIN_AGREE or adverse_pts > max_adverse or rr < MIN_RR:
-        return None, reason + " | SKIP: not clean enough yet", None
-    return side, reason + " | ENTRY", levels
+    if grade is None:
+        why = "last candle did not confirm" if not confirmed else "not strong enough for RISKY/SAFE/GUARANTEED"
+        return None, reason + f" | SKIP: {why}", None
+    return side, reason + f" | {grade} ENTRY", levels
 
 
 def make_levels(side, entry, level_pts):
@@ -628,9 +694,13 @@ def fmt(price):
 
 
 def signal_message(sig):
-    mark = "🟢" if sig["side"] == "BUY" else "🔴"
+    grade = sig.get("grade") or "SAFE"
+    meta = GRADE_META.get(grade, GRADE_META["SAFE"])
+    side_mark = "🟢" if sig["side"] == "BUY" else "🔴"
     return (
-        f"{mark} {sig['side']} {SYMBOL}  (auto entry · M{SIGNAL_TF_MIN})\n"
+        f"{meta['mark']} {meta['title']}\n"
+        f"{side_mark} {sig['side']} {SYMBOL}  (auto · M{SIGNAL_TF_MIN})\n"
+        f"{meta['note']}\n"
         f"{sig['reason']}\n"
         f"Entry: {fmt(sig['entry'])}\n"
         f"SL:  {fmt(sig['sl'])}  ({sig['sl_points']:.0f} pts)\n"
@@ -777,6 +847,7 @@ def step(state):
             "tp1_hit": False,
             "reason": reason,
             "symbol": SYMBOL,
+            "grade": level_pts.get("grade"),
         }
         send(signal_message(sig))
         state["active"] = sig
@@ -825,8 +896,8 @@ def main():
         f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
         f"SL {SL_POINTS} pts (≈ ${SL_POINTS * POINT:.2f}). TP1/TP2 from forecast.\n"
         f"{status.upper()} — {detail}\n\n"
-        f"It will stay quiet on BUY/SELL until a clean setup appears, "
-        f"but it scans every new M{SIGNAL_TF_MIN} candle and can text skips.\n\n"
+        f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
+        f"It scans every new M{SIGNAL_TF_MIN} candle and can text skips.\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start
