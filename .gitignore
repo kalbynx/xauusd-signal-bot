@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+state.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+xau-venv/
+Kronos/
+*.log
+.DS_Store
+Thumbs.db
