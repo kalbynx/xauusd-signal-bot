@@ -75,8 +75,13 @@ LOOKBACK = int(os.getenv("LOOKBACK", "400"))
 PRED_LEN = int(os.getenv("PRED_LEN", "12" if SIGNAL_TF_MIN == 5 else "30"))
 SAMPLE_COUNT = int(os.getenv("SAMPLE_COUNT", "5"))
 MIN_MOVE_POINTS = int(os.getenv("MIN_MOVE_POINTS", str(SL_POINTS)))
-MIN_AGREE = float(os.getenv("MIN_AGREE", "0.75"))
+# Crypto forecasts are noisier — slightly easier bar than gold unless overridden.
+CRYPTO_MIN_MOVE_POINTS = int(os.getenv("CRYPTO_MIN_MOVE_POINTS", "300"))
+MIN_AGREE = float(os.getenv("MIN_AGREE", "0.65"))
 MIN_RR = float(os.getenv("MIN_RR", "1.0"))
+# Telegram: tell you each time a candle was scanned but skipped (so silence ≠ dead bot).
+NOTIFY_SKIPS = os.getenv("NOTIFY_SKIPS", "1").strip() not in ("0", "false", "False", "no")
+HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "20"))
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
@@ -545,21 +550,23 @@ def judge(last_close, pred, last_candle):
     rr = tp2_pts / SL_POINTS if SL_POINTS else 0
 
     # Gold: adverse must stay smaller than the predicted move.
-    # Crypto: allow a pullback up to the stop distance (forecast wicks are wild).
-    max_adverse = SL_POINTS if is_crypto() else move
+    # Crypto: allow a pullback up to 2x the stop (forecast closes still swing a lot).
+    max_adverse = (SL_POINTS * 2) if is_crypto() else move
+    need_move = CRYPTO_MIN_MOVE_POINTS if is_crypto() else MIN_MOVE_POINTS
 
     reason = (
-        f"M{SIGNAL_TF_MIN} perfect setup | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
+        f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
         f"{end_pts:+.0f} pts, {with_it}/{len(closes)} with it, "
-        f"adverse {adverse_pts:.0f} pts (max {max_adverse:.0f}), RR {rr:.2f}"
+        f"adverse {adverse_pts:.0f}/{max_adverse:.0f}, need move>={need_move}, "
+        f"agree>={MIN_AGREE:.0%}, RR {rr:.2f}"
     )
     levels = {"tp1_points": tp1_pts, "tp2_points": tp2_pts, "sl_points": SL_POINTS}
 
     if not candle_confirms(side, last_candle):
-        return None, reason + " | skipped: last candle did not confirm", None
-    if move < MIN_MOVE_POINTS or agree < MIN_AGREE or adverse_pts > max_adverse or rr < MIN_RR:
-        return None, reason + " | skipped: not clean enough", None
-    return side, reason, levels
+        return None, reason + " | SKIP: last candle did not confirm", None
+    if move < need_move or agree < MIN_AGREE or adverse_pts > max_adverse or rr < MIN_RR:
+        return None, reason + " | SKIP: not clean enough yet", None
+    return side, reason + " | ENTRY", levels
 
 
 def make_levels(side, entry, level_pts):
@@ -684,7 +691,15 @@ def poll_telegram_commands(state):
                 f"{extra}\n\n{choice_menu()}"
             )
         elif cmd in ("/help", "/start", "/symbols", "/menu"):
-            send(choice_menu())
+            send(
+                choice_menu()
+                + "\n\nThe bot only texts a BUY/SELL when a clean setup appears. "
+                "Between signals it keeps scanning each new M5 candle. "
+                "Send /status anytime."
+            )
+        elif cmd in ("/why", "/last"):
+            last = state.get("last_skip") or "No scan yet — waiting for the next closed M5 candle."
+            send(f"Last scan on {SYMBOL}:\n{last}")
 
 
 # -------------------------------------------------------------------- state
@@ -731,17 +746,25 @@ def step(state):
         return
 
     if not market_open:
+        maybe_heartbeat(state, "Market closed for this symbol — not scanning entries.")
         return
 
     df = get_candles(SIGNAL_TF_MIN, LOOKBACK + 5)
     closed_time = str(pd.Timestamp(df["time"].iloc[-2]))
     if closed_time == state.get("last_candle"):
+        maybe_heartbeat(
+            state,
+            f"Still watching {SYMBOL} M{SIGNAL_TF_MIN}. "
+            f"Waiting for the next candle close.\n"
+            f"Last scan: {state.get('last_skip') or 'none yet'}",
+        )
         return
 
     last_close, pred, candle_time, last_candle = forecast(df)
     state["last_candle"] = str(candle_time)
     side, reason, level_pts = judge(last_close, pred, last_candle)
     log.info("judge %s | %s", side or "SKIP", reason)
+    state["last_skip"] = reason
     if side and level_pts:
         bid, ask = latest_price()
         entry = ask if side == "BUY" else bid
@@ -757,6 +780,29 @@ def step(state):
         }
         send(signal_message(sig))
         state["active"] = sig
+        state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
+    elif NOTIFY_SKIPS:
+        send(
+            f"Scanning {SYMBOL} (M{SIGNAL_TF_MIN}) — no entry yet\n"
+            f"{reason}\n"
+            f"Still searching for a cleaner setup. /why for this again."
+        )
+        state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
+    save_state(state)
+
+
+def maybe_heartbeat(state, text):
+    """Occasional 'still alive' ping so Telegram does not look frozen."""
+    if HEARTBEAT_MINUTES <= 0:
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    last = state.get("last_heartbeat")
+    if last:
+        age_m = (now - pd.Timestamp(last)).total_seconds() / 60
+        if age_m < HEARTBEAT_MINUTES:
+            return
+    send(f"Still online — searching\n{text}")
+    state["last_heartbeat"] = now.isoformat()
     save_state(state)
 
 
@@ -779,6 +825,8 @@ def main():
         f"Brain: Kronos-{KRONOS_SIZE}, next {PRED_LEN * SIGNAL_TF_MIN} min\n"
         f"SL {SL_POINTS} pts (≈ ${SL_POINTS * POINT:.2f}). TP1/TP2 from forecast.\n"
         f"{status.upper()} — {detail}\n\n"
+        f"It will stay quiet on BUY/SELL until a clean setup appears, "
+        f"but it scans every new M{SIGNAL_TF_MIN} candle and can text skips.\n\n"
         f"{choice_menu()}"
     )
     state["market_open"] = None  # force a fresh open/closed notice after start
