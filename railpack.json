@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "provider": "python",
+  "packages": {
+    "python": "3.12"
+  },
+  "buildAptPackages": ["git"],
+  "deploy": {
+    "startCommand": "python start.py",
+    "aptPackages": ["git"]
+  }
+}

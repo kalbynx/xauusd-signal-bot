@@ -1,6 +1,6 @@
 [build]
-builder = "RAILPACK"
-buildCommand = "pip install -r requirements.txt"
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
 
 [deploy]
 startCommand = "python start.py"
