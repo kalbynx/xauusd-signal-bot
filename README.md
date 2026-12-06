@@ -75,7 +75,7 @@ On each new closed candle:
 
 ## Deploy on Railway
 
-1. New project → Deploy from GitHub → `kalbynx/xauusd-signal-bot`
+1. New project → Deploy from GitHub → `kbsol0209-design/xauusd-signal-bot`
 2. In Variables, set at least:
 
 ```
@@ -97,7 +97,7 @@ First boot downloads Kronos-mini weights (can take a few minutes).
 ### 1. Clone this repo
 
 ```powershell
-git clone https://github.com/kalbynx/xauusd-signal-bot.git
+git clone https://github.com/kbsol0209-design/xauusd-signal-bot.git
 cd xauusd-signal-bot
 ```
 
