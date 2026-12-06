@@ -102,9 +102,13 @@ BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
 BTC_MAX_AGREE = float(os.getenv("BTC_MAX_AGREE", "0.90"))
 BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))  # 3+ → 75%+ OK including 90%+/100%
 BTC_SOFT_STREAK = int(os.getenv("BTC_SOFT_STREAK", "2"))  # streak 2 only inside 75–90% band
-BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.015"))  # 1.5% — a bit wider than ETH
+BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.01"))  # 1.0% — 1.5% made RR stuck at 1.0 vs M1 targets
 BTC_MIN_MOVE_POINTS = int(os.getenv("BTC_MIN_MOVE_POINTS", "800"))
-BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.2"))
+BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.0"))
+# M1 last candle is noisy; strong streak skips the candle-confirm gate.
+BTC_SKIP_CANDLE_IF_STREAK = os.getenv("BTC_SKIP_CANDLE_IF_STREAK", "1").strip() not in (
+    "0", "false", "False", "no",
+)
 # Never spam Telegram with "no entry yet" skips. Only entries + TP/SL updates.
 NOTIFY_SKIPS = False
 HEARTBEAT_MINUTES = float(os.getenv("HEARTBEAT_MINUTES", "0"))  # 0 = no "still online" spam
@@ -702,22 +706,27 @@ def grade_entry(
 
     # Strength can come from the early push or the full-horizon end.
     strength = max(move, early_move)
+    # BTC uses min_rr >= 1.0 and a wide % stop — don't demand 0.45×SL of move (often impossible on M1).
+    btc_style = min_rr >= 1.0
+    strength_need = need_move if btc_style else max(need_move, sl_pts * 0.45)
+    early_need = need_move if btc_style else max(need_move, sl_pts * 0.6)
+    safe_rr_need = min_rr if btc_style else max(1.2, min_rr)
+    guaranteed_rr_need = max(1.2, min_rr) if btc_style else 1.5
 
     # GUARANTEED: early streak, not "still agreeing by candle 8".
     if (
         streak >= GUARANTEED_STREAK
-        and early_move >= max(need_move, sl_pts * 0.6)
+        and early_move >= early_need
         and adverse_ok_guaranteed
-        and rr >= 1.5
+        and rr >= guaranteed_rr_need
         and confirmed
     ):
         return "GUARANTEED"
     if (
         agree >= max(0.75, min_agree)
-        # vs huge crypto stops, RR already enforces distance — don't demand ~0.8×SL move.
-        and strength >= max(need_move, sl_pts * 0.45)
+        and strength >= strength_need
         and adverse_ok_safe
-        and rr >= max(1.2, min_rr)
+        and rr >= safe_rr_need
         and confirmed
     ):
         return "SAFE"
@@ -802,8 +811,8 @@ def analyze(last_close, pred, last_candle):
         allow_risky = BTC_ALLOW_RISKY
         min_agree = BTC_MIN_AGREE
         min_rr = BTC_MIN_RR
-        # Strong streak (3+): 75%+ OK even at 100%. Soft streak (2): only the 75–90% band.
-        mid_band = BTC_MIN_AGREE <= agree < BTC_MAX_AGREE
+        # Strong streak (3+): 75%+ OK even at 100%. Soft streak (2): 75–90% band (inclusive).
+        mid_band = BTC_MIN_AGREE <= agree <= BTC_MAX_AGREE
         strong_ok = streak >= BTC_MIN_STREAK and agree >= BTC_MIN_AGREE
         soft_ok = streak >= BTC_SOFT_STREAK and streak < BTC_MIN_STREAK and mid_band
         if not (strong_ok or soft_ok):
@@ -812,7 +821,7 @@ def analyze(last_close, pred, last_candle):
                 skip = f"BTC needs {BTC_SOFT_STREAK}+ early candles same way"
             elif agree < BTC_MIN_AGREE:
                 skip = f"BTC agree {agree:.0%} < {BTC_MIN_AGREE:.0%}"
-            elif streak < BTC_MIN_STREAK and agree >= BTC_MAX_AGREE:
+            elif streak < BTC_MIN_STREAK and agree > BTC_MAX_AGREE:
                 skip = (
                     f"BTC agree {agree:.0%} needs streak {BTC_MIN_STREAK}+ "
                     f"(soft streak only allows {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%})"
@@ -863,7 +872,16 @@ def analyze(last_close, pred, last_candle):
     rr = tp2_pts / sl_pts if sl_pts else 0
 
     max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
-    confirmed = candle_confirms(side, last_candle)
+    raw_confirmed = candle_confirms(side, last_candle)
+    # BTC M1: one noisy minute often blocks a clean streak — waive when streak is strong.
+    confirmed = raw_confirmed
+    if (
+        is_btc()
+        and BTC_SKIP_CANDLE_IF_STREAK
+        and streak >= BTC_MIN_STREAK
+        and not raw_confirmed
+    ):
+        confirmed = True
     grade_kwargs = dict(
         agree=agree,
         move=move,
@@ -881,11 +899,12 @@ def analyze(last_close, pred, last_candle):
     grade = grade_entry(confirmed=confirmed, **grade_kwargs)
     grade_if_candle = grade_entry(confirmed=True, **grade_kwargs)
 
+    candle_note = "OK" if raw_confirmed else ("WAIVED" if confirmed else "NO")
     reason = (
         f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
         f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
         f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-        f"SL {sl_pts} pts, RR {rr:.2f}, candle {'OK' if confirmed else 'NO'}"
+        f"SL {sl_pts} pts, RR {rr:.2f}, candle {candle_note}"
     )
     if grade is None:
         if not confirmed:
