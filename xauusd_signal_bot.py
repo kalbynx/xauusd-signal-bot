@@ -95,7 +95,9 @@ MIN_RR = float(os.getenv("MIN_RR", "1.0"))
 GUARANTEED_STREAK = int(os.getenv("GUARANTEED_STREAK", "4"))
 # BTC: Kronos is noisier here than ETH. No RISKY, stricter agree, early streak required.
 BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "0").strip() not in ("0", "false", "False", "no")
+# Overnight shadow: 75–90% agree was the only +avg bucket; 90%+ lost hard.
 BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
+BTC_MAX_AGREE = float(os.getenv("BTC_MAX_AGREE", "0.90"))
 BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))
 BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.015"))  # 1.5% — a bit wider than ETH
 BTC_MIN_MOVE_POINTS = int(os.getenv("BTC_MIN_MOVE_POINTS", "800"))
@@ -776,14 +778,23 @@ def analyze(last_close, pred, last_candle):
         allow_risky = BTC_ALLOW_RISKY
         min_agree = BTC_MIN_AGREE
         min_rr = BTC_MIN_RR
-        if streak < BTC_MIN_STREAK:
-            # Hard gate: BTC needs an early push, not just a wild candle-8 endpoint.
+        if streak < BTC_MIN_STREAK or not (BTC_MIN_AGREE <= agree < BTC_MAX_AGREE):
+            # Hard gates: early push + the 75–90% agree band that actually printed +avg.
             confirmed = candle_confirms(side, last_candle)
+            if streak < BTC_MIN_STREAK:
+                skip = f"BTC needs {BTC_MIN_STREAK}+ early candles same way"
+            elif agree < BTC_MIN_AGREE:
+                skip = f"BTC agree {agree:.0%} < {BTC_MIN_AGREE:.0%}"
+            else:
+                skip = (
+                    f"BTC agree {agree:.0%} too high "
+                    f"(only {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%} band)"
+                )
             reason = (
                 f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
                 f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
                 f"{with_it}/{len(closes)} with it ({agree:.0%}), adverse {adverse_pts:.0f}, "
-                f"SL {sl_pts} pts | SKIP: BTC needs {BTC_MIN_STREAK}+ early candles same way"
+                f"SL {sl_pts} pts | SKIP: {skip}"
             )
             return {
                 "side": side,
@@ -799,7 +810,7 @@ def analyze(last_close, pred, last_candle):
                 "candle_ok": bool(confirmed),
                 "grade": None,
                 "grade_if_candle": None,
-                "skip_reason": f"BTC streak {streak} < {BTC_MIN_STREAK}",
+                "skip_reason": skip,
                 "reason": reason,
                 "streak": streak,
             }
