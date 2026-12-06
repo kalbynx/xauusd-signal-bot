@@ -46,7 +46,10 @@ _load_dotenv(os.path.join(BOT_DIR, ".env"))
 from journal import JOURNAL, summarize_scans, summarize_trades, to_ts  # noqa: E402
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+# Your private chat (detailed signals + commands). Keep this as your user id.
 CHAT_ID = str(os.getenv("TELEGRAM_CHAT_ID", "")).strip()
+# Optional public/private channel (-100…). Gets the VIP ET card only — no lot advice.
+CHANNEL_ID = str(os.getenv("TELEGRAM_CHANNEL_ID", "")).strip()
 
 # Canonical Exness names. Change here if your broker uses a suffix (XAUUSDm, BTCUSDm).
 SYMBOL_PRESETS = {
@@ -119,8 +122,12 @@ COOLDOWN_MINUTES = float(os.getenv("COOLDOWN_MINUTES", "15"))
 MOVE_SL_TO_TP1_AFTER_TP1 = os.getenv("MOVE_SL_TO_TP1_AFTER_TP1", "1").strip() not in (
     "0", "false", "False", "no",
 )
-# Optional lot size so Telegram can show estimated $ P/L (Exness contract dependent).
-LOT_SIZE = float(os.getenv("LOT_SIZE", "0.01"))
+# Base lot = SAFE size. GUARANTEED / RISKY scale from this (Exness usually 0.01 steps).
+LOT_SIZE = float(os.getenv("LOT_SIZE", "0.02"))
+LOT_MULT_GUARANTEED = float(os.getenv("LOT_MULT_GUARANTEED", "1.5"))
+LOT_MULT_SAFE = float(os.getenv("LOT_MULT_SAFE", "1.0"))
+LOT_MULT_RISKY = float(os.getenv("LOT_MULT_RISKY", "0.5"))
+LOT_MIN = float(os.getenv("LOT_MIN", "0.01"))
 # $ per 1.00 price move per 1.00 lot. Crypto CFDs on many Exness accounts ≈ 1.
 USD_PER_PRICE_PER_LOT = float(os.getenv("USD_PER_PRICE_PER_LOT", "1"))
 
@@ -1223,24 +1230,42 @@ def maybe_tune_from_journal():
 
 
 # ----------------------------------------------------------------- telegram
-def send(text):
-    if not TOKEN or not CHAT_ID:
+def send_to(chat_id, text):
+    if not TOKEN or not chat_id:
         log.warning("Telegram is not configured. Would send:\n%s", text)
         return
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
             json={
-                "chat_id": CHAT_ID,
+                "chat_id": chat_id,
                 "text": text,
                 "disable_web_page_preview": True,
             },
             timeout=15,
         )
         if not response.ok:
-            log.error("Telegram error %s: %s", response.status_code, response.text)
+            log.error("Telegram error %s → %s: %s", response.status_code, chat_id, response.text)
     except requests.RequestException as exc:
         log.error("Telegram send failed: %s", exc)
+
+
+def send(text):
+    """Owner-only (commands, status, market notes). Never posts to the channel."""
+    send_to(CHAT_ID, text)
+
+
+def send_signal_alert(sig):
+    """Detailed card → you; VIP ET card → channel (if set)."""
+    send_to(CHAT_ID, owner_signal_message(sig))
+    if CHANNEL_ID:
+        send_to(CHANNEL_ID, channel_signal_message(sig))
+
+
+def send_event_alert(sig, event, price):
+    send_to(CHAT_ID, owner_event_message(sig, event, price))
+    if CHANNEL_ID:
+        send_to(CHANNEL_ID, channel_event_message(sig, event, price))
 
 
 def fmt(price):
@@ -1253,10 +1278,29 @@ def price_move_usd(entry, exit_price, side):
     return (float(exit_price) - float(entry)) * direction
 
 
-def pnl_usd(entry, exit_price, side):
-    """Estimated account $ using LOT_SIZE (override with env if your contract differs)."""
+def suggested_lot(grade):
+    """Pick lot from grade. LOT_SIZE = SAFE; GUARANTEED bigger, RISKY smaller."""
+    mult = {
+        "GUARANTEED": LOT_MULT_GUARANTEED,
+        "SAFE": LOT_MULT_SAFE,
+        "RISKY": LOT_MULT_RISKY,
+    }.get(grade or "SAFE", LOT_MULT_SAFE)
+    lot = LOT_SIZE * mult
+    # Exness micro step
+    lot = max(LOT_MIN, round(lot + 1e-9, 2))
+    return lot
+
+
+def lot_of(sig):
+    if sig.get("lot") is not None:
+        return float(sig["lot"])
+    return suggested_lot(sig.get("grade"))
+
+
+def pnl_usd(entry, exit_price, side, lot=None):
+    """Estimated account $ at the given lot (defaults to SAFE LOT_SIZE)."""
     move = price_move_usd(entry, exit_price, side)
-    return move * USD_PER_PRICE_PER_LOT * LOT_SIZE
+    return move * USD_PER_PRICE_PER_LOT * float(lot if lot is not None else LOT_SIZE)
 
 
 def money(n):
@@ -1268,85 +1312,165 @@ def pts_from_entry(sig, level_price):
     return abs(float(level_price) - float(sig["entry"])) / POINT
 
 
-def signal_message(sig):
-    """Channel-style card for VIP ET TRADING (works in private chat or channel)."""
+def owner_signal_message(sig):
+    """Private DM: full judge detail + suggested lot for this grade."""
     grade = sig.get("grade") or "SAFE"
+    meta = GRADE_META.get(grade, GRADE_META["SAFE"])
     side = sig["side"]
     sym = sig.get("symbol") or SYMBOL
     side_mark = "🟢" if side == "BUY" else "🔴"
+    lot = lot_of(sig)
+    tp3 = sig.get("tp3", sig["tp2"])
+    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], side, lot)
+    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], side, lot)
+    tp3_usd = pnl_usd(sig["entry"], tp3, side, lot)
+    sl_usd = pnl_usd(sig["entry"], sig["sl"], side, lot)
+    tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
+    tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
+    tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, tp3))
+    sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
+    return (
+        f"{meta['mark']} {meta['title']}\n"
+        f"{side_mark} {side} {sym}  (auto · M{SIGNAL_TF_MIN})\n"
+        f"{meta['note']}\n"
+        f"{sig.get('reason') or ''}\n"
+        f"📦 Suggested lot: {lot:.2f}  ({grade} · base SAFE={LOT_SIZE:.2f})\n"
+        f"Entry: {fmt(sig['entry'])}\n"
+        f"SL:  {fmt(sig['sl'])}  ({sl_pts:.0f} pts)  risk ~{money(sl_usd)} @ {lot:.2f} lot\n"
+        f"TP1: {fmt(sig['tp1'])}  ({tp1_pts:.0f} pts)  ~{money(tp1_usd)} @ {lot:.2f} lot\n"
+        f"TP2: {fmt(sig['tp2'])}  ({tp2_pts:.0f} pts)  ~{money(tp2_usd)} @ {lot:.2f} lot\n"
+        f"TP3: {fmt(tp3)}  ({tp3_pts:.0f} pts)  ~{money(tp3_usd)} @ {lot:.2f} lot\n"
+        f"After TP1, SL → TP1. After TP2, SL → TP2. Monitored until SL or TP3."
+    )
+
+
+def channel_signal_message(sig):
+    """Public channel card — VIP ET style (not a clone of other rooms)."""
+    side = sig["side"]
+    sym = sig.get("symbol") or SYMBOL
+    arrow = "▲ BUY" if side == "BUY" else "▼ SELL"
+    side_dot = "●" if side == "BUY" else "○"
     tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
     tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
     tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, sig.get("tp3", sig["tp2"])))
     sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
     tp3 = sig.get("tp3", sig["tp2"])
     return (
-        f"🚨 {BRAND_NAME} 🚨\n\n"
-        f"📊 Symbol: {sym}\n"
-        f"⚡ Signal: {side} {side_mark}\n"
-        f"⏱ Timeframe: M{SIGNAL_TF_MIN}\n"
-        f"🏷 Grade: {grade}\n\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 TRADING LEVELS\n\n"
-        f"🔹 ENTRY: {fmt(sig['entry'])}\n\n"
-        f"🛑 SL: {fmt(sig['sl'])}\n"
-        f"🥇 TP1: {fmt(sig['tp1'])}\n"
-        f"🥈 TP2: {fmt(sig['tp2'])}\n"
-        f"🥉 TP3: {fmt(tp3)}\n\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
-        f"📌 Target Potential\n"
-        f"🥇 TP1: +{tp1_pts:.1f} Points\n"
-        f"🥈 TP2: +{tp2_pts:.1f} Points\n"
-        f"🥉 TP3: +{tp3_pts:.1f} Points\n"
-        f"🛑 SL: -{sl_pts:.1f} Points\n\n"
-        f"⏳ This signal will be monitored until SL or TP3 is reached.\n"
-        f"After TP1, SL moves to TP1. After TP2, SL moves to TP2.\n\n"
-        f"👑 {BRAND_NAME}"
+        f"✦ {BRAND_NAME}\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"{side_dot} {arrow}  ·  {sym}  ·  M{SIGNAL_TF_MIN}\n\n"
+        f"▸ Entry   {fmt(sig['entry'])}\n"
+        f"▸ Stop    {fmt(sig['sl'])}\n"
+        f"▸ TP1     {fmt(sig['tp1'])}\n"
+        f"▸ TP2     {fmt(sig['tp2'])}\n"
+        f"▸ TP3     {fmt(tp3)}\n\n"
+        f"Δ Points\n"
+        f"  TP1  +{tp1_pts:.0f}   TP2  +{tp2_pts:.0f}   TP3  +{tp3_pts:.0f}\n"
+        f"  SL   −{sl_pts:.0f}\n\n"
+        f"Live until Stop or TP3.\n"
+        f"━━━━━━━━━━━━━━\n"
+        f"{BRAND_NAME}"
     )
 
 
-def event_message(sig, event, price):
+def owner_event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
-    gained = pnl_usd(sig["entry"], price, side)
+    lot = lot_of(sig)
+    gained = pnl_usd(sig["entry"], price, side, lot)
     pts = points_between(side, sig["entry"], price)
-    header = f"🚨 {BRAND_NAME} 🚨\n\n📊 {sym} · {side}"
     if event == "TP1":
         return (
-            f"{header}\n🥇 TP1 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
-            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"SL → TP1. Continuing to TP2 / TP3.\n\n👑 {BRAND_NAME}"
+            f"TP1 hit ({side} {sym}) at {fmt(price)} (+{pts:.0f} pts)\n"
+            f"Locked ~{money(gained)} @ {lot:.2f} lot\n"
+            f"Continuing toward TP2 / TP3."
         )
     if event == "LOCK":
         return (
-            f"{header}\n🔒 SL moved to TP1 ({fmt(price)})\n"
+            f"SL moved to TP1 ({fmt(price)}) — profit locked\n"
             f"Move your stop to {fmt(price)} in MT5.\n"
-            f"Watching TP2 / TP3.\n\n👑 {BRAND_NAME}"
+            f"Floating lock ~{money(gained)} @ {lot:.2f} lot. Watching TP2 / TP3."
         )
     if event == "TP2":
         return (
-            f"{header}\n🥈 TP2 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
-            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"SL → TP2. Continuing to TP3.\n\n👑 {BRAND_NAME}"
+            f"TP2 hit ({side} {sym}) at {fmt(price)} (+{pts:.0f} pts)\n"
+            f"Locked ~{money(gained)} @ {lot:.2f} lot\n"
+            f"Continuing toward TP3."
         )
     if event == "LOCK2":
         return (
-            f"{header}\n🔒 SL moved to TP2 ({fmt(price)})\n"
+            f"SL moved to TP2 ({fmt(price)}) — profit locked\n"
             f"Move your stop to {fmt(price)} in MT5.\n"
-            f"Watching TP3.\n\n👑 {BRAND_NAME}"
+            f"Floating lock ~{money(gained)} @ {lot:.2f} lot. Watching TP3."
         )
     if event == "TP3":
         return (
-            f"{header}\n🥉 TP3 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
-            f"Closed ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"Signal closed.\n\n👑 {BRAND_NAME}"
+            f"TP3 hit ({side} {sym}) at {fmt(price)} (+{pts:.0f} pts)\n"
+            f"Closed ~{money(gained)} @ {lot:.2f} lot\n"
+            f"Signal closed."
+        )
+    if event == "SL":
+        label = "breakeven/lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
+        return (
+            f"SL hit ({side} {sym}) at {fmt(price)} ({label}) ({pts:+.0f} pts)\n"
+            f"Result ~{money(gained)} @ {lot:.2f} lot\n"
+            f"Signal closed."
+        )
+    return f"{event} ({side} {sym}) at {fmt(price)} ~{money(gained)} @ {lot:.2f} lot"
+
+
+def channel_event_message(sig, event, price):
+    side, sym = sig["side"], sig.get("symbol") or SYMBOL
+    pts = points_between(side, sig["entry"], price)
+    head = f"✦ {BRAND_NAME} · {sym} {side}"
+    if event == "TP1":
+        return (
+            f"{head}\n"
+            f"✓ TP1 @ {fmt(price)}  (+{pts:.0f})\n"
+            f"Stop → TP1 · running to TP2 / TP3\n"
+            f"━━━━━━━━━━━━━━"
+        )
+    if event == "LOCK":
+        return (
+            f"{head}\n"
+            f"⧉ Stop locked @ TP1 ({fmt(price)})\n"
+            f"Watching TP2 / TP3\n"
+            f"━━━━━━━━━━━━━━"
+        )
+    if event == "TP2":
+        return (
+            f"{head}\n"
+            f"✓ TP2 @ {fmt(price)}  (+{pts:.0f})\n"
+            f"Stop → TP2 · running to TP3\n"
+            f"━━━━━━━━━━━━━━"
+        )
+    if event == "LOCK2":
+        return (
+            f"{head}\n"
+            f"⧉ Stop locked @ TP2 ({fmt(price)})\n"
+            f"Watching TP3\n"
+            f"━━━━━━━━━━━━━━"
+        )
+    if event == "TP3":
+        return (
+            f"{head}\n"
+            f"★ TP3 @ {fmt(price)}  (+{pts:.0f})\n"
+            f"Trade closed\n"
+            f"━━━━━━━━━━━━━━"
         )
     if event == "SL":
         label = "lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
         return (
-            f"{header}\n🛑 SL HIT at {fmt(price)} ({label}) ({pts:+.0f} pts)\n"
-            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"Signal closed.\n\n👑 {BRAND_NAME}"
+            f"{head}\n"
+            f"✕ Stop hit @ {fmt(price)} ({label})\n"
+            f"Trade closed\n"
+            f"━━━━━━━━━━━━━━"
         )
-    return f"{header}\n{event} at {fmt(price)} ~{money(gained)}\n\n👑 {BRAND_NAME}"
+    return f"{head}\n{event} @ {fmt(price)}\n━━━━━━━━━━━━━━"
+
+
+# Back-compat aliases used elsewhere if any
+signal_message = owner_signal_message
+event_message = owner_event_message
 
 
 def poll_telegram_commands(state):
@@ -1396,9 +1520,13 @@ def poll_telegram_commands(state):
                 age_m = (
                     pd.Timestamp.now(tz="UTC") - pd.Timestamp(active["time"])
                 ).total_seconds() / 60
+                lot = active.get("lot") or suggested_lot(active.get("grade"))
+                tp3 = active.get("tp3", active.get("tp2"))
                 active_txt = (
-                    f"{active['side']} {active.get('symbol') or SYMBOL} from {fmt(active['entry'])}\n"
-                    f"SL {fmt(active['sl'])} · TP1 {fmt(active['tp1'])} · TP2 {fmt(active['tp2'])}\n"
+                    f"{active['side']} {active.get('symbol') or SYMBOL} "
+                    f"{active.get('grade') or ''} from {fmt(active['entry'])}\n"
+                    f"Lot {float(lot):.2f} · SL {fmt(active['sl'])} · "
+                    f"TP1 {fmt(active['tp1'])} · TP2 {fmt(active['tp2'])} · TP3 {fmt(tp3)}\n"
                     f"Open {age_m:.0f} min · expires ~{expire_limit_hours():.1f}h · monitoring ON"
                 )
             else:
@@ -1489,7 +1617,7 @@ def step(state):
                         "LOCK2": sig["sl"],
                         "TP3": sig.get("tp3", sig["tp2"]),
                     }.get(event, sig["sl"])
-                    send(event_message(sig, event, price))
+                    send_event_alert(sig, event, price)
                     JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
             else:
                 last = m1.iloc[-1]
@@ -1518,7 +1646,7 @@ def step(state):
                 pass
             mark = (bid if sig["side"] == "BUY" else ask) or sig["entry"]
             send(
-                f"Signal expired after {limit_h:.1f}h ({sig['side']} {SYMBOL}). TP2/SL not hit.\n"
+                f"Signal expired after {limit_h:.1f}h ({sig['side']} {SYMBOL}). TP3/SL not hit.\n"
                 f"Price now {fmt(mark)} (~{money(pnl_usd(sig['entry'], mark, sig['side']))} if closed here)."
             )
             JOURNAL.trade_event(sig.get("id"), "EXPIRED", mark)
@@ -1601,6 +1729,8 @@ def scan(state, allow_entry):
             level_pts["tp2_points"] + level_pts["tp1_points"],
         )
         now = pd.Timestamp.now(tz="UTC")
+        grade = a["grade"]
+        lot = suggested_lot(grade)
         sig = {
             "side": side,
             "entry": entry,
@@ -1613,13 +1743,14 @@ def scan(state, allow_entry):
             "sl_locked": False,
             "reason": reason,
             "symbol": SYMBOL,
-            "grade": a["grade"],
+            "grade": grade,
+            "lot": lot,
             "agree": a["agree"],
             "rr": a["rr"],
             "scan_id": scan_id,
         }
         JOURNAL.open_trade(sig)
-        send(signal_message(sig))
+        send_signal_alert(sig)
         state["active"] = sig
         state["last_heartbeat"] = pd.Timestamp.now(tz="UTC").isoformat()
     # Skips stay in logs only — no Telegram spam every M5 candle.
@@ -1675,6 +1806,8 @@ def main():
         f"{resumed}"
         f"{status.upper()} — {detail}\n\n"
         f"Entries are labeled RISKY / SAFE / GUARANTEED (confidence only).\n"
+        f"Private DM = detailed + suggested lot. "
+        f"Channel = VIP ET card{' ON' if CHANNEL_ID else ' (set TELEGRAM_CHANNEL_ID)'}.\n"
         f"Only entries and trade updates are texted. /stats = win rates, /backtest = last test.\n\n"
         f"{choice_menu()}"
     )
