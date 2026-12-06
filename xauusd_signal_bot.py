@@ -80,6 +80,8 @@ SIGNAL_TF_MIN = int(os.getenv("SIGNAL_TF_MIN", "5"))
 if SIGNAL_TF_MIN not in (1, 5):
     raise SystemExit("SIGNAL_TF_MIN must be 1 or 5")
 LOOKBACK = int(os.getenv("LOOKBACK", "400"))
+# Yahoo M1 only keeps ~7 days and sometimes returns a short first page — don't crash.
+MIN_LOOKBACK = int(os.getenv("MIN_LOOKBACK", "200"))
 PRED_LEN_M5 = int(os.getenv("PRED_LEN_M5", os.getenv("PRED_LEN", "8")))
 PRED_LEN_M1 = int(os.getenv("PRED_LEN_M1", "20"))
 PRED_LEN = PRED_LEN_M5 if SIGNAL_TF_MIN == 5 else PRED_LEN_M1
@@ -264,29 +266,31 @@ def _normalize_ohlcv(raw):
     return raw[cols].dropna().reset_index(drop=True)
 
 
-def _yahoo_download(ticker, tf_min, retries=3):
-    """Yahoo flakes a lot. Retry, and for crypto fall back across intervals/periods."""
+def _yahoo_download(ticker, tf_min, retries=3, min_rows=None):
+    """Yahoo flakes a lot. Retry, prefer longer history, keep the best non-empty pull."""
     import yfinance as yf
 
+    need = int(min_rows or (LOOKBACK + 5))
     attempts = []
     if tf_min <= 1:
+        # 1d first used to "succeed" with ~280 bars and never try 5d/7d — lookback then crashed.
         attempts.extend([
-            (f"{tf_min}m", "1d"),
+            (f"{tf_min}m", "7d"),
             (f"{tf_min}m", "5d"),
-            ("5m", "5d"),
-            ("5m", "7d"),
+            (f"{tf_min}m", "1d"),
         ])
     elif tf_min <= 5:
         attempts.extend([
-            (f"{tf_min}m", "5d"),
-            (f"{tf_min}m", "7d"),
             (f"{tf_min}m", "60d"),
+            (f"{tf_min}m", "7d"),
+            (f"{tf_min}m", "5d"),
             ("15m", "60d"),
         ])
     else:
         attempts.extend([(f"{tf_min}m", "60d"), (f"{tf_min}m", "730d")])
 
     last_err = None
+    best = None
     for interval, period in attempts:
         for attempt in range(retries):
             try:
@@ -298,17 +302,31 @@ def _yahoo_download(ticker, tf_min, retries=3):
                     auto_adjust=True,
                     threads=False,
                 )
-                if raw is not None and not raw.empty:
-                    if interval != f"{tf_min}m":
-                        log.warning(
-                            "Yahoo %s: using %s/%s fallback (wanted %sm)",
-                            ticker, interval, period, tf_min,
-                        )
-                    return _normalize_ohlcv(raw)
-                last_err = f"empty ({interval}/{period})"
+                if raw is None or raw.empty:
+                    last_err = f"empty ({interval}/{period})"
+                    time.sleep(0.8 * (attempt + 1))
+                    continue
+                df = _normalize_ohlcv(raw)
+                if interval != f"{tf_min}m":
+                    log.warning(
+                        "Yahoo %s: using %s/%s fallback (wanted %sm)",
+                        ticker, interval, period, tf_min,
+                    )
+                if best is None or len(df) > len(best):
+                    best = df
+                if len(df) >= need:
+                    return df
+                last_err = f"short ({interval}/{period} → {len(df)} bars, need {need})"
+                break  # try a longer period, not the same short one again
             except Exception as exc:
                 last_err = str(exc)
-            time.sleep(0.8 * (attempt + 1))
+                time.sleep(0.8 * (attempt + 1))
+    if best is not None and len(best) >= MIN_LOOKBACK:
+        log.warning(
+            "Yahoo %s: only %s bars (wanted %s). Using what we have.",
+            ticker, len(best), need,
+        )
+        return best
     raise RuntimeError(f"Yahoo failed for {ticker} after retries: {last_err}")
 
 
@@ -329,7 +347,7 @@ def get_candles(tf_min, n=200, symbol=None):
         df = df[["time", "open", "high", "low", "close", "volume"]].dropna().tail(n).reset_index(drop=True)
     else:
         ticker = yahoo_ticker(sym)
-        df = _yahoo_download(ticker, tf_min).tail(n).reset_index(drop=True)
+        df = _yahoo_download(ticker, tf_min, min_rows=max(n, LOOKBACK + 5)).tail(n).reset_index(drop=True)
     _candle_cache[cache_key] = df
     return df
 
@@ -582,8 +600,13 @@ def _window_inputs(closed):
 def forecast(df):
     """Forecast from the latest closed candles (the last row of df is still forming)."""
     closed = df.iloc[:-1].tail(LOOKBACK).reset_index(drop=True)
+    if len(closed) < MIN_LOOKBACK:
+        raise RuntimeError(
+            f"Need at least {MIN_LOOKBACK} closed candles for Kronos, have {len(closed)} "
+            f"(Yahoo M1 history is short — try /m5 or wait for more bars)"
+        )
     if len(closed) < LOOKBACK:
-        raise RuntimeError(f"Need {LOOKBACK} closed candles, have {len(closed)}")
+        log.warning("Lookback short: using %s closed candles (wanted %s)", len(closed), LOOKBACK)
     x_df, x_timestamp, y_timestamp = _window_inputs(closed)
     pred = PREDICTOR.predict(
         df=x_df,
@@ -1379,7 +1402,14 @@ def scan(state, allow_entry):
         )
         return
 
-    last_close, pred, candle_time, last_candle = forecast(df)
+    try:
+        last_close, pred, candle_time, last_candle = forecast(df)
+    except RuntimeError as exc:
+        # Yahoo M1 short history used to spam ERROR every 15s — wait quietly.
+        log.warning("scan paused: %s", exc)
+        state["last_skip"] = str(exc)
+        save_state(state)
+        return
     state["last_candle"] = str(candle_time)
     a = analyze(last_close, pred, last_candle)
     reason = a["reason"] if a else "Kronos forecast is flat"
