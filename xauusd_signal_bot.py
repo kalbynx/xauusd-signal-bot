@@ -124,7 +124,7 @@ LOT_SIZE = float(os.getenv("LOT_SIZE", "0.01"))
 USD_PER_PRICE_PER_LOT = float(os.getenv("USD_PER_PRICE_PER_LOT", "1"))
 
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
-EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))
+EXPIRE_HOURS = float(os.getenv("EXPIRE_HOURS", "4"))  # hard cap; live expire uses forecast horizon too
 STALE_TICK_SECONDS = int(os.getenv("STALE_TICK_SECONDS", "180"))
 STATE_FILE = os.getenv("STATE_FILE", os.path.join(BOT_DIR, "state.json"))
 # Key for the open-signal state in the database. Only one bot should run per key.
@@ -208,6 +208,44 @@ def apply_timeframe(tf_min, state=None):
     log.info("Timeframe M%s · forecast next %s candles (~%s min)", tf_min, PRED_LEN, PRED_LEN * tf_min)
 
 
+def expire_limit_hours():
+    """Don't sit on a trade forever — about 3× the forecast window, capped by EXPIRE_HOURS."""
+    horizon_h = (PRED_LEN * SIGNAL_TF_MIN) / 60.0
+    return min(EXPIRE_HOURS, max(1.0, horizon_h * 3.0))
+
+
+def cancel_active_trade(state, reason):
+    """Stop monitoring an open signal (symbol/TF switch). Tell Telegram + journal."""
+    sig = state.get("active")
+    if not sig or sig.get("status") == "closed":
+        state["active"] = None
+        return
+    sym = (sig.get("symbol") or SYMBOL).upper()
+    try:
+        if sym == SYMBOL:
+            bid, ask = latest_price()
+            mark = (bid if sig["side"] == "BUY" else ask) or float(sig["entry"])
+        else:
+            mark = float(get_candles(1, 5, symbol=sym)["close"].iloc[-1])
+    except Exception:
+        mark = float(sig["entry"])
+    send(
+        f"Stopped watching {sig['side']} {sym} ({reason})\n"
+        f"Entry {fmt(sig['entry'])} → now {fmt(mark)} "
+        f"(~{money(pnl_usd(sig['entry'], mark, sig['side']))} if closed here).\n"
+        f"No more TP/SL alerts for that signal."
+    )
+    JOURNAL.trade_event(sig.get("id"), "CANCELLED", mark)
+    JOURNAL.close_trade(
+        sig.get("id"),
+        "CANCELLED",
+        points_between(sig["side"], sig["entry"], mark),
+        pnl_usd(sig["entry"], mark, sig["side"]),
+    )
+    state["active"] = None
+    log.info("Cancelled active %s %s (%s)", sig["side"], sym, reason)
+
+
 def switch_timeframe(state, tf_min):
     """Telegram /m1 or /m5 — keep the symbol, change the chart."""
     tf_min = int(tf_min)
@@ -219,9 +257,9 @@ def switch_timeframe(state, tf_min):
         )
         return
     old = SIGNAL_TF_MIN
+    if state.get("active"):
+        cancel_active_trade(state, f"switched chart M{old}→M{tf_min}")
     apply_timeframe(tf_min, state)
-    # Drop an open signal so it is not managed on the wrong chart speed.
-    state["active"] = None
     save_state(state)
     send(
         f"Chart M{old} → M{SIGNAL_TF_MIN} on {SYMBOL}\n"
@@ -534,9 +572,10 @@ def switch_symbol(state, alias):
 
     old = SYMBOL
     old_tf = SIGNAL_TF_MIN
+    if state.get("active"):
+        cancel_active_trade(state, f"switched {old}→{new_sym}")
     SYMBOL = new_sym
     apply_timeframe(default_tf, state)
-    state["active"] = None
     state["market_open"] = None
     state["symbol"] = SYMBOL
     save_state(state)
@@ -1292,11 +1331,23 @@ def poll_telegram_commands(state):
             extra = ""
             if alts:
                 extra = "\nAlso open: " + ", ".join(f"/{k} ({s})" for k, s, _ in alts)
+            active = state.get("active")
+            if active:
+                age_m = (
+                    pd.Timestamp.now(tz="UTC") - pd.Timestamp(active["time"])
+                ).total_seconds() / 60
+                active_txt = (
+                    f"{active['side']} {active.get('symbol') or SYMBOL} from {fmt(active['entry'])}\n"
+                    f"SL {fmt(active['sl'])} · TP1 {fmt(active['tp1'])} · TP2 {fmt(active['tp2'])}\n"
+                    f"Open {age_m:.0f} min · expires ~{expire_limit_hours():.1f}h · monitoring ON"
+                )
+            else:
+                active_txt = "none"
             send(
                 f"Watching {SYMBOL} · M{SIGNAL_TF_MIN}\n"
                 f"Kronos next {PRED_LEN * SIGNAL_TF_MIN} min ({PRED_LEN} candles)\n"
                 f"{status.upper()} — {detail}\n"
-                f"Active signal: {state['active']['side'] if state.get('active') else 'none'}"
+                f"Active signal: {active_txt}"
                 f"{extra}\n\n{choice_menu()}"
             )
         elif cmd in ("/help", "/start", "/symbols", "/menu"):
@@ -1357,23 +1408,45 @@ def step(state):
 
     sig = state.get("active")
     if sig:
-        # Ignore leftover signals from a previous symbol after a switch.
+        # Leftover from a prior symbol — close it properly (do not silent-drop).
         if sig.get("symbol") and sig["symbol"] != SYMBOL:
-            state["active"] = None
+            cancel_active_trade(state, f"symbol is now {SYMBOL}")
             save_state(state)
             return
         sig.setdefault(
             "start", (pd.Timestamp(sig["time"]).floor("min") + pd.Timedelta(minutes=1)).isoformat()
         )
         try:
-            for event in advance_trade(sig, get_candles(1, 300)):
-                price = {"TP1": sig["tp1"], "LOCK": sig["sl"], "TP2": sig["tp2"]}.get(event, sig["sl"])
-                send(event_message(sig, event, price))
-                JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
+            # Always watch on M1 so TP/SL can fire between signal-TF candles.
+            m1 = get_candles(1, 400)
+            events = advance_trade(sig, m1)
+            if events:
+                for event in events:
+                    price = {"TP1": sig["tp1"], "LOCK": sig["sl"], "TP2": sig["tp2"]}.get(
+                        event, sig["sl"]
+                    )
+                    send(event_message(sig, event, price))
+                    JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
+            else:
+                last = m1.iloc[-1]
+                last_px = float(last["close"])
+                to_tp1 = abs(sig["tp1"] - last_px) / POINT
+                to_sl = abs(sig["sl"] - last_px) / POINT
+                log.info(
+                    "watching %s %s entry=%s last=%s | %.0f pts to TP1 · %.0f pts to SL · age %.0f min",
+                    sig["side"],
+                    sig.get("symbol") or SYMBOL,
+                    fmt(sig["entry"]),
+                    fmt(last_px),
+                    to_tp1,
+                    to_sl,
+                    (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 60,
+                )
         except Exception as exc:
             log.warning("Could not check TP/SL while market status=%s: %s", market_open, exc)
         age_h = (pd.Timestamp.now(tz="UTC") - pd.Timestamp(sig["time"])).total_seconds() / 3600
-        if sig["status"] != "closed" and age_h > EXPIRE_HOURS:
+        limit_h = expire_limit_hours()
+        if sig["status"] != "closed" and age_h > limit_h:
             bid, ask = (None, None)
             try:
                 bid, ask = latest_price()
@@ -1381,7 +1454,7 @@ def step(state):
                 pass
             mark = (bid if sig["side"] == "BUY" else ask) or sig["entry"]
             send(
-                f"Signal expired after {EXPIRE_HOURS}h ({sig['side']} {SYMBOL}). TP2/SL not hit.\n"
+                f"Signal expired after {limit_h:.1f}h ({sig['side']} {SYMBOL}). TP2/SL not hit.\n"
                 f"Price now {fmt(mark)} (~{money(pnl_usd(sig['entry'], mark, sig['side']))} if closed here)."
             )
             JOURNAL.trade_event(sig.get("id"), "EXPIRED", mark)
