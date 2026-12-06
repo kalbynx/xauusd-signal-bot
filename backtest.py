@@ -96,7 +96,8 @@ def simulate_live(scans):
     """One trade at a time with the same cooldowns as the live bot."""
     if scans.empty:
         return scans
-    graded = scans[scans["grade"].notna() & scans["outcome"].isin(["TP2", "TP1_LOCK", "SL", "EXPIRED"])]
+    ok = ["TP3", "TP2", "TP2_LOCK", "TP1_LOCK", "SL", "EXPIRED"]
+    graded = scans[scans["grade"].notna() & scans["outcome"].isin(ok)]
     graded = graded.sort_values("start_at")
     free_at = None
     taken = []
@@ -105,7 +106,7 @@ def simulate_live(scans):
         if free_at is not None and start < free_at:
             continue
         taken.append(row)
-        cool = 5 if row["outcome"] == "TP2" else bot.COOLDOWN_MINUTES
+        cool = 5 if row["outcome"] in ("TP3", "TP2") else bot.COOLDOWN_MINUTES
         free_at = to_ts(row["exit_at"]) + pd.Timedelta(minutes=cool)
     return pd.DataFrame(taken)
 

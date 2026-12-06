@@ -735,7 +735,7 @@ def grade_entry(
     Label confidence only — not a promise the trade will win.
       GUARANTEED = first GUARANTEED_STREAK forecast candles push the same way
       SAFE       = solid setup on the full horizon
-      RISKY      = weak / borderline (off for BTC by default)
+      RISKY      = weak / borderline (on for BTC when BTC_ALLOW_RISKY=1)
     """
     if not confirmed or move <= 0 or rr < min_rr or agree < min_agree:
         return None
