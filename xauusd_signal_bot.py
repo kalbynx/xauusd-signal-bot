@@ -97,10 +97,11 @@ MIN_RR = float(os.getenv("MIN_RR", "1.0"))
 GUARANTEED_STREAK = int(os.getenv("GUARANTEED_STREAK", "4"))
 # BTC: Kronos is noisier here than ETH. No RISKY, stricter agree, early streak required.
 BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "0").strip() not in ("0", "false", "False", "no")
-# Overnight shadow: 75–90% agree was the only +avg bucket; 90%+ lost hard.
+# Overnight: 75–90% was +avg. On M1 Kronos often prints 100% — allow that when streak is strong.
 BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
 BTC_MAX_AGREE = float(os.getenv("BTC_MAX_AGREE", "0.90"))
-BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))
+BTC_MIN_STREAK = int(os.getenv("BTC_MIN_STREAK", "3"))  # 3+ → 75%+ OK including 90%+/100%
+BTC_SOFT_STREAK = int(os.getenv("BTC_SOFT_STREAK", "2"))  # streak 2 only inside 75–90% band
 BTC_SL_PCT = float(os.getenv("BTC_SL_PCT", "0.015"))  # 1.5% — a bit wider than ETH
 BTC_MIN_MOVE_POINTS = int(os.getenv("BTC_MIN_MOVE_POINTS", "800"))
 BTC_MIN_RR = float(os.getenv("BTC_MIN_RR", "1.2"))
@@ -801,18 +802,23 @@ def analyze(last_close, pred, last_candle):
         allow_risky = BTC_ALLOW_RISKY
         min_agree = BTC_MIN_AGREE
         min_rr = BTC_MIN_RR
-        if streak < BTC_MIN_STREAK or not (BTC_MIN_AGREE <= agree < BTC_MAX_AGREE):
-            # Hard gates: early push + the 75–90% agree band that actually printed +avg.
+        # Strong streak (3+): 75%+ OK even at 100%. Soft streak (2): only the 75–90% band.
+        mid_band = BTC_MIN_AGREE <= agree < BTC_MAX_AGREE
+        strong_ok = streak >= BTC_MIN_STREAK and agree >= BTC_MIN_AGREE
+        soft_ok = streak >= BTC_SOFT_STREAK and streak < BTC_MIN_STREAK and mid_band
+        if not (strong_ok or soft_ok):
             confirmed = candle_confirms(side, last_candle)
-            if streak < BTC_MIN_STREAK:
-                skip = f"BTC needs {BTC_MIN_STREAK}+ early candles same way"
+            if streak < BTC_SOFT_STREAK:
+                skip = f"BTC needs {BTC_SOFT_STREAK}+ early candles same way"
             elif agree < BTC_MIN_AGREE:
                 skip = f"BTC agree {agree:.0%} < {BTC_MIN_AGREE:.0%}"
-            else:
+            elif streak < BTC_MIN_STREAK and agree >= BTC_MAX_AGREE:
                 skip = (
-                    f"BTC agree {agree:.0%} too high "
-                    f"(only {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%} band)"
+                    f"BTC agree {agree:.0%} needs streak {BTC_MIN_STREAK}+ "
+                    f"(soft streak only allows {BTC_MIN_AGREE:.0%}-{BTC_MAX_AGREE:.0%})"
                 )
+            else:
+                skip = "BTC filters not met"
             reason = (
                 f"M{SIGNAL_TF_MIN} scan | Kronos next {PRED_LEN * SIGNAL_TF_MIN} min: "
                 f"{end_pts:+.0f} pts, streak {streak}/{GUARANTEED_STREAK}, "
