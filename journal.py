@@ -373,7 +373,8 @@ def _outcome_line(label, part):
     out = part["outcome"]
     return (
         f"{label}: {n} | win {100.0 * wins / n:.0f}% | avg {pts.mean():+.0f} pts | "
-        f"TP2 {int((out == 'TP2').sum())} · TP1-lock {int((out == 'TP1_LOCK').sum())} · "
+        f"TP3 {int((out == 'TP3').sum())} · TP2-lock {int((out == 'TP2_LOCK').sum())} · "
+        f"TP1-lock {int((out == 'TP1_LOCK').sum())} · "
         f"SL {int((out == 'SL').sum())} · exp {int((out == 'EXPIRED').sum())}"
     )
 

@@ -95,8 +95,9 @@ MIN_RR = float(os.getenv("MIN_RR", "1.0"))
 # GUARANTEED = first N forecast candles all push the same way (not "8/8 by the end").
 # After ~4 M5 candles the move often stalls, so we grade on that early streak.
 GUARANTEED_STREAK = int(os.getenv("GUARANTEED_STREAK", "4"))
-# BTC: Kronos is noisier here than ETH. No RISKY, stricter agree, early streak required.
-BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "0").strip() not in ("0", "false", "False", "no")
+# BTC: allow RISKY + SAFE + GUARANTEED (still uses streak / agree gates).
+BTC_ALLOW_RISKY = os.getenv("BTC_ALLOW_RISKY", "1").strip() not in ("0", "false", "False", "no")
+BRAND_NAME = os.getenv("BRAND_NAME", "VIP ET TRADING").strip() or "VIP ET TRADING"
 # Overnight: 75–90% was +avg. On M1 Kronos often prints 100% — allow that when streak is strong.
 BTC_MIN_AGREE = float(os.getenv("BTC_MIN_AGREE", "0.75"))
 BTC_MAX_AGREE = float(os.getenv("BTC_MAX_AGREE", "0.90"))
@@ -883,6 +884,7 @@ def analyze(last_close, pred, last_candle):
                 "sl_points": float(sl_pts),
                 "tp1_points": float(max(MIN_TP1_POINTS, sl_pts * 0.5)),
                 "tp2_points": float(max(MIN_TP2_POINTS, sl_pts)),
+                "tp3_points": float(max(MIN_TP2_POINTS, sl_pts) * 1.5),
                 "rr": 0.0,
                 "candle_ok": bool(confirmed),
                 "grade": None,
@@ -908,6 +910,7 @@ def analyze(last_close, pred, last_candle):
     tp1_pts = max(tp2_pts * 0.5, MIN_TP1_POINTS, sl_pts * 0.5)
     if tp1_pts > tp2_pts:
         tp1_pts = tp2_pts
+    tp3_pts = max(tp2_pts * 1.5, tp2_pts + tp1_pts, MIN_TP2_POINTS * 1.5)
     rr = tp2_pts / sl_pts if sl_pts else 0
 
     max_adverse = (sl_pts * 2) if is_crypto() else max(move, sl_pts)
@@ -948,8 +951,8 @@ def analyze(last_close, pred, last_candle):
     if grade is None:
         if not confirmed:
             skip_reason = "last candle did not confirm"
-        elif is_btc() and not allow_risky:
-            skip_reason = "not SAFE/GUARANTEED (BTC skips RISKY)"
+        elif is_btc() and not allow_risky and (grade_if_candle == "RISKY" or grade is None):
+            skip_reason = "not SAFE/GUARANTEED (BTC RISKY off)"
         else:
             skip_reason = "not strong enough"
         reason += f" | SKIP: {skip_reason}"
@@ -966,6 +969,7 @@ def analyze(last_close, pred, last_candle):
         "sl_points": float(sl_pts),
         "tp1_points": float(tp1_pts),
         "tp2_points": float(tp2_pts),
+        "tp3_points": float(tp3_pts),
         "rr": float(rr),
         "candle_ok": bool(confirmed),
         "grade": grade,
@@ -978,38 +982,41 @@ def analyze(last_close, pred, last_candle):
 
 def make_levels(side, entry, level_pts):
     direction = 1 if side == "BUY" else -1
+    tp3_pts = float(level_pts.get("tp3_points") or level_pts["tp2_points"] * 1.5)
     return {
         "sl": entry - direction * level_pts["sl_points"] * POINT,
         "tp1": entry + direction * level_pts["tp1_points"] * POINT,
         "tp2": entry + direction * level_pts["tp2_points"] * POINT,
+        "tp3": entry + direction * tp3_pts * POINT,
         "sl_points": level_pts["sl_points"],
         "tp1_points": level_pts["tp1_points"],
         "tp2_points": level_pts["tp2_points"],
+        "tp3_points": tp3_pts,
     }
 
 
 def advance_trade(t, candles):
     """
     Walk candles from t["start"] and update the trade dict in place.
-    Events: TP1, LOCK (SL moved to TP1), TP2, SL. Safe to call repeatedly on an
-    overlapping candle window: SL is not checked on candles at or before the
-    lock candle, so the old pre-TP1 candles cannot fake an SL after the lock.
-    On a candle that tags TP1 the TP is assumed to come first.
+    Events: TP1, LOCK (SL→TP1), TP2, LOCK2 (SL→TP2), TP3, SL.
+    Monitors until SL or TP3. Safe to call repeatedly on overlapping windows.
     """
     buy = t["side"] == "BUY"
     start = to_ts(t["start"])
     lock_time = to_ts(t["lock_time"]) if t.get("lock_time") else None
+    tp3 = float(t["tp3"]) if t.get("tp3") is not None else float(t["tp2"])
     events = []
     for _, candle in candles[candles["time"] >= start].iterrows():
         ct = to_ts(candle["time"])
         hi, lo = float(candle["high"]), float(candle["low"])
         tp1_hit = hi >= t["tp1"] if buy else lo <= t["tp1"]
         tp2_hit = hi >= t["tp2"] if buy else lo <= t["tp2"]
+        tp3_hit = hi >= tp3 if buy else lo <= tp3
         sl_hit = lo <= t["sl"] if buy else hi >= t["sl"]
         if lock_time is not None and ct <= lock_time:
             sl_hit = False
 
-        if (tp1_hit or tp2_hit) and not t.get("tp1_hit"):
+        if (tp1_hit or tp2_hit or tp3_hit) and not t.get("tp1_hit"):
             t["tp1_hit"] = True
             events.append("TP1")
             if MOVE_SL_TO_TP1_AFTER_TP1 and not t.get("sl_locked"):
@@ -1020,9 +1027,20 @@ def advance_trade(t, candles):
                 sl_hit = False
                 events.append("LOCK")
 
-        if tp2_hit:
+        if (tp2_hit or tp3_hit) and not t.get("tp2_hit"):
+            t["tp2_hit"] = True
             events.append("TP2")
-            t.update(status="closed", exit_reason="TP2", exit=float(t["tp2"]), exit_time=ct.isoformat())
+            if MOVE_SL_TO_TP1_AFTER_TP1:
+                t["sl"] = float(t["tp2"])
+                t["sl_locked"] = True
+                t["lock_time"] = ct.isoformat()
+                lock_time = ct
+                sl_hit = False
+                events.append("LOCK2")
+
+        if tp3_hit:
+            events.append("TP3")
+            t.update(status="closed", exit_reason="TP3", exit=tp3, exit_time=ct.isoformat())
             break
         if sl_hit:
             events.append("SL")
@@ -1032,9 +1050,13 @@ def advance_trade(t, candles):
 
 
 def outcome_of(t):
-    """TP2, TP1_LOCK (stopped at the locked TP1), or SL."""
+    """TP3, TP2_LOCK, TP1_LOCK, or SL."""
+    if t.get("exit_reason") == "TP3":
+        return "TP3"
     if t.get("exit_reason") == "TP2":
         return "TP2"
+    if t.get("tp2_hit") and t.get("sl_locked"):
+        return "TP2_LOCK"
     return "TP1_LOCK" if t.get("sl_locked") else "SL"
 
 
@@ -1184,10 +1206,10 @@ def maybe_tune_from_journal():
     """
     global MIN_AGREE
     rows = JOURNAL.safe(
-        "SELECT outcome FROM trades WHERE grade='GUARANTEED' AND outcome IN ('TP2','TP1_LOCK','SL')",
+        "SELECT outcome FROM trades WHERE grade='GUARANTEED' AND outcome IN ('TP3','TP2','TP2_LOCK','TP1_LOCK','SL')",
         fetch=True,
     )
-    wins = sum(1 for r in rows if r["outcome"] in ("TP2", "TP1_LOCK"))
+    wins = sum(1 for r in rows if r["outcome"] in ("TP3", "TP2", "TP2_LOCK", "TP1_LOCK"))
     total = len(rows)
     if total < 8:
         return
@@ -1208,7 +1230,11 @@ def send(text):
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            json={"chat_id": CHAT_ID, "text": text},
+            json={
+                "chat_id": CHAT_ID,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
             timeout=15,
         )
         if not response.ok:
@@ -1238,55 +1264,89 @@ def money(n):
     return f"{sign}${n:.2f}"
 
 
+def pts_from_entry(sig, level_price):
+    return abs(float(level_price) - float(sig["entry"])) / POINT
+
+
 def signal_message(sig):
+    """Channel-style card for VIP ET TRADING (works in private chat or channel)."""
     grade = sig.get("grade") or "SAFE"
-    meta = GRADE_META.get(grade, GRADE_META["SAFE"])
-    side_mark = "🟢" if sig["side"] == "BUY" else "🔴"
-    tp1_usd = pnl_usd(sig["entry"], sig["tp1"], sig["side"])
-    tp2_usd = pnl_usd(sig["entry"], sig["tp2"], sig["side"])
-    sl_usd = pnl_usd(sig["entry"], sig["sl"], sig["side"])
+    side = sig["side"]
+    sym = sig.get("symbol") or SYMBOL
+    side_mark = "🟢" if side == "BUY" else "🔴"
+    tp1_pts = float(sig.get("tp1_points") or pts_from_entry(sig, sig["tp1"]))
+    tp2_pts = float(sig.get("tp2_points") or pts_from_entry(sig, sig["tp2"]))
+    tp3_pts = float(sig.get("tp3_points") or pts_from_entry(sig, sig.get("tp3", sig["tp2"])))
+    sl_pts = float(sig.get("sl_points") or pts_from_entry(sig, sig["sl"]))
+    tp3 = sig.get("tp3", sig["tp2"])
     return (
-        f"{meta['mark']} {meta['title']}\n"
-        f"{side_mark} {sig['side']} {SYMBOL}  (auto · M{SIGNAL_TF_MIN})\n"
-        f"{meta['note']}\n"
-        f"{sig['reason']}\n"
-        f"Entry: {fmt(sig['entry'])}\n"
-        f"SL:  {fmt(sig['sl'])}  ({sig['sl_points']:.0f} pts)  risk ~{money(sl_usd)} @ {LOT_SIZE} lot\n"
-        f"TP1: {fmt(sig['tp1'])}  ({sig['tp1_points']:.0f} pts)  ~{money(tp1_usd)} @ {LOT_SIZE} lot\n"
-        f"TP2: {fmt(sig['tp2'])}  ({sig['tp2_points']:.0f} pts)  ~{money(tp2_usd)} @ {LOT_SIZE} lot\n"
-        f"After TP1, SL moves to TP1 to lock that gain."
+        f"🚨 {BRAND_NAME} 🚨\n\n"
+        f"📊 Symbol: {sym}\n"
+        f"⚡ Signal: {side} {side_mark}\n"
+        f"⏱ Timeframe: M{SIGNAL_TF_MIN}\n"
+        f"🏷 Grade: {grade}\n\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 TRADING LEVELS\n\n"
+        f"🔹 ENTRY: {fmt(sig['entry'])}\n\n"
+        f"🛑 SL: {fmt(sig['sl'])}\n"
+        f"🥇 TP1: {fmt(sig['tp1'])}\n"
+        f"🥈 TP2: {fmt(sig['tp2'])}\n"
+        f"🥉 TP3: {fmt(tp3)}\n\n"
+        f"━━━━━━━━━━━━━━━━━━\n\n"
+        f"📌 Target Potential\n"
+        f"🥇 TP1: +{tp1_pts:.1f} Points\n"
+        f"🥈 TP2: +{tp2_pts:.1f} Points\n"
+        f"🥉 TP3: +{tp3_pts:.1f} Points\n"
+        f"🛑 SL: -{sl_pts:.1f} Points\n\n"
+        f"⏳ This signal will be monitored until SL or TP3 is reached.\n"
+        f"After TP1, SL moves to TP1. After TP2, SL moves to TP2.\n\n"
+        f"👑 {BRAND_NAME}"
     )
 
 
 def event_message(sig, event, price):
     side, sym = sig["side"], sig.get("symbol") or SYMBOL
     gained = pnl_usd(sig["entry"], price, side)
+    pts = points_between(side, sig["entry"], price)
+    header = f"🚨 {BRAND_NAME} 🚨\n\n📊 {sym} · {side}"
     if event == "TP1":
         return (
-            f"TP1 hit ({side} {sym}) at {fmt(price)}\n"
-            f"Locked ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"Continuing toward TP2."
+            f"{header}\n🥇 TP1 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
+            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
+            f"SL → TP1. Continuing to TP2 / TP3.\n\n👑 {BRAND_NAME}"
         )
     if event == "LOCK":
         return (
-            f"SL moved to TP1 ({fmt(price)}) — profit locked\n"
+            f"{header}\n🔒 SL moved to TP1 ({fmt(price)})\n"
             f"Move your stop to {fmt(price)} in MT5.\n"
-            f"Floating lock ~{money(gained)} @ {LOT_SIZE} lot. Watching TP2."
+            f"Watching TP2 / TP3.\n\n👑 {BRAND_NAME}"
         )
     if event == "TP2":
         return (
-            f"TP2 hit ({side} {sym}) at {fmt(price)}\n"
+            f"{header}\n🥈 TP2 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
+            f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
+            f"SL → TP2. Continuing to TP3.\n\n👑 {BRAND_NAME}"
+        )
+    if event == "LOCK2":
+        return (
+            f"{header}\n🔒 SL moved to TP2 ({fmt(price)})\n"
+            f"Move your stop to {fmt(price)} in MT5.\n"
+            f"Watching TP3.\n\n👑 {BRAND_NAME}"
+        )
+    if event == "TP3":
+        return (
+            f"{header}\n🥉 TP3 HIT at {fmt(price)} (+{pts:.0f} pts)\n"
             f"Closed ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"Signal closed."
+            f"Signal closed.\n\n👑 {BRAND_NAME}"
         )
     if event == "SL":
-        label = "breakeven/lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
+        label = "lock" if sig.get("sl_locked") or sig.get("tp1_hit") else "stop"
         return (
-            f"SL hit ({side} {sym}) at {fmt(price)} ({label})\n"
+            f"{header}\n🛑 SL HIT at {fmt(price)} ({label}) ({pts:+.0f} pts)\n"
             f"Result ~{money(gained)} @ {LOT_SIZE} lot\n"
-            f"Signal closed."
+            f"Signal closed.\n\n👑 {BRAND_NAME}"
         )
-    return f"{event} ({side} {sym}) at {fmt(price)} ~{money(gained)}"
+    return f"{header}\n{event} at {fmt(price)} ~{money(gained)}\n\n👑 {BRAND_NAME}"
 
 
 def poll_telegram_commands(state):
@@ -1422,9 +1482,13 @@ def step(state):
             events = advance_trade(sig, m1)
             if events:
                 for event in events:
-                    price = {"TP1": sig["tp1"], "LOCK": sig["sl"], "TP2": sig["tp2"]}.get(
-                        event, sig["sl"]
-                    )
+                    price = {
+                        "TP1": sig["tp1"],
+                        "LOCK": sig["sl"],
+                        "TP2": sig["tp2"],
+                        "LOCK2": sig["sl"],
+                        "TP3": sig.get("tp3", sig["tp2"]),
+                    }.get(event, sig["sl"])
                     send(event_message(sig, event, price))
                     JOURNAL.trade_event(sig.get("id"), event, price, sl=sig["sl"])
             else:
@@ -1467,7 +1531,7 @@ def step(state):
                 points_between(sig["side"], sig["entry"], sig["exit"]),
                 pnl_usd(sig["entry"], sig["exit"], sig["side"]),
             )
-            mins = 5 if outcome == "TP2" else COOLDOWN_MINUTES
+            mins = 5 if outcome in ("TP2", "TP3") else COOLDOWN_MINUTES
             state["cooldown_until"] = (
                 pd.Timestamp.now(tz="UTC") + pd.Timedelta(minutes=mins)
             ).isoformat()
@@ -1531,6 +1595,11 @@ def scan(state, allow_entry):
         if level_pts["tp2_points"] < level_pts["sl_points"]:
             level_pts["tp2_points"] = level_pts["sl_points"]
             level_pts["tp1_points"] = max(level_pts["tp1_points"], level_pts["sl_points"] * 0.5)
+        level_pts["tp3_points"] = max(
+            float(level_pts.get("tp3_points") or 0),
+            level_pts["tp2_points"] * 1.5,
+            level_pts["tp2_points"] + level_pts["tp1_points"],
+        )
         now = pd.Timestamp.now(tz="UTC")
         sig = {
             "side": side,
@@ -1540,6 +1609,7 @@ def scan(state, allow_entry):
             "start": (now.floor("min") + pd.Timedelta(minutes=1)).isoformat(),
             "status": "open",
             "tp1_hit": False,
+            "tp2_hit": False,
             "sl_locked": False,
             "reason": reason,
             "symbol": SYMBOL,
